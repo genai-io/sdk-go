@@ -85,25 +85,93 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 		thought := false
 		var terminalErr error
 
+		// Track parts that already streamed deltas so .done / output_item.done /
+		// response.completed fallbacks recover non-delta gateways without
+		// duplicating streamed text.
+		type partKey struct {
+			output, content int64
+		}
+		textStreamed := make(map[partKey]bool)
+		refusalStreamed := make(map[partKey]bool)
+		emitMessage := func(outputIndex int64, msg wire.ResponseOutputMessage) bool {
+			for ci, part := range msg.Content {
+				key := partKey{output: outputIndex, content: int64(ci)}
+				switch part.Type {
+				case "output_text":
+					if part.Text != "" && !textStreamed[key] {
+						textStreamed[key] = true
+						if !yield(ai.Delta{Block: ai.TextBlock(part.Text)}, nil) {
+							return false
+						}
+					}
+				case "refusal":
+					if part.Refusal != "" && !refusalStreamed[key] {
+						refusalStreamed[key] = true
+						refused = true
+						if !yield(ai.Delta{Block: ai.TextBlock(part.Refusal), StopReason: ai.StopRefusal}, nil) {
+							return false
+						}
+					}
+				}
+			}
+			return true
+		}
+		emitCompletedMessages := func(resp wire.Response) bool {
+			for oi, item := range resp.Output {
+				if item.Type == "message" && !emitMessage(int64(oi), item.AsMessage()) {
+					return false
+				}
+			}
+			return true
+		}
+
 	events:
 		for stream.Next() {
 			event := stream.Current()
 
 			switch event.Type {
 			case "response.output_text.delta":
-				if !yield(ai.Delta{Block: ai.TextBlock(event.AsResponseOutputTextDelta().Delta)}, nil) {
+				delta := event.AsResponseOutputTextDelta()
+				textStreamed[partKey{output: delta.OutputIndex, content: delta.ContentIndex}] = true
+				if !yield(ai.Delta{Block: ai.TextBlock(delta.Delta)}, nil) {
 					return
+				}
+
+			case "response.output_text.done":
+				done := event.AsResponseOutputTextDone()
+				key := partKey{output: done.OutputIndex, content: done.ContentIndex}
+				if done.Text != "" && !textStreamed[key] {
+					textStreamed[key] = true
+					if !yield(ai.Delta{Block: ai.TextBlock(done.Text)}, nil) {
+						return
+					}
 				}
 
 			case "response.refusal.delta":
 				// A refusal is an answer, not a failure: the text is what the
 				// model produced, and the stop reason is what says it declined.
+				delta := event.AsResponseRefusalDelta()
 				refused = true
+				refusalStreamed[partKey{output: delta.OutputIndex, content: delta.ContentIndex}] = true
 				if !yield(ai.Delta{
-					Block:      ai.TextBlock(event.AsResponseRefusalDelta().Delta),
+					Block:      ai.TextBlock(delta.Delta),
 					StopReason: ai.StopRefusal,
 				}, nil) {
 					return
+				}
+
+			case "response.refusal.done":
+				done := event.AsResponseRefusalDone()
+				key := partKey{output: done.OutputIndex, content: done.ContentIndex}
+				if done.Refusal != "" && !refusalStreamed[key] {
+					refused = true
+					refusalStreamed[key] = true
+					if !yield(ai.Delta{
+						Block:      ai.TextBlock(done.Refusal),
+						StopReason: ai.StopRefusal,
+					}, nil) {
+						return
+					}
 				}
 
 			case "response.reasoning_summary_part.added":
@@ -147,8 +215,13 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				}
 
 			case "response.output_item.done":
-				item := event.AsResponseOutputItemDone().Item
+				done := event.AsResponseOutputItemDone()
+				item := done.Item
 				switch item.Type {
+				case "message":
+					if !emitMessage(done.OutputIndex, item.AsMessage()) {
+						return
+					}
 				case "reasoning":
 					if reasoning, ok := extractReasoningItem(item); ok {
 						if !yield(ai.Delta{Block: ai.ReasoningBlock(reasoning)}, nil) {
@@ -170,6 +243,9 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 			case "response.completed":
 				resp := event.AsResponseCompleted().Response
 				complete = true
+				if !emitCompletedMessages(resp) {
+					return
+				}
 				// A Responses-compatible endpoint that emits only this event
 				// says which outcome it means in the status.
 				switch resp.Status {
@@ -198,6 +274,9 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				// Incomplete and failed are event types of their own, not a
 				// status inside response.completed.
 				resp := event.AsResponseIncomplete().Response
+				if !emitCompletedMessages(resp) {
+					return
+				}
 				if !yield(finalDelta(resp, incompleteStop(resp)), nil) {
 					return
 				}

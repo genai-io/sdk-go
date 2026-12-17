@@ -76,6 +76,7 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 		// stop reason would otherwise overwrite the refusal.
 		refused := false
 		complete := false
+		produced := false
 
 		for stream.Next() {
 			chunk := stream.Current()
@@ -85,11 +86,13 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				// may reason with no switch to declare — a local model, or a
 				// gateway deciding for itself.
 				if text := reasoningText(choice.Delta.RawJSON()); text != "" {
+					produced = true
 					if !yield(ai.Delta{Block: ai.ThinkingBlock(text, "")}, nil) {
 						return
 					}
 				}
 				if choice.Delta.Content != "" {
+					produced = true
 					if !yield(ai.Delta{Block: ai.TextBlock(choice.Delta.Content)}, nil) {
 						return
 					}
@@ -98,6 +101,7 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 					// A refusal is an answer, not a failure: the text is what the
 					// model produced, and the stop reason is what says it declined.
 					refused = true
+					produced = true
 					if !yield(ai.Delta{Block: ai.TextBlock(choice.Delta.Refusal), StopReason: ai.StopRefusal}, nil) {
 						return
 					}
@@ -113,6 +117,7 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				out.Model, out.ID = chunk.Model, chunk.ID
 
 				for _, tc := range choice.Delta.ToolCalls {
+					produced = true
 					if progress := calls.add(tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments); progress != nil {
 						if !yield(ai.Delta{Progress: progress}, nil) {
 							return
@@ -165,7 +170,7 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 			}
 			return
 		}
-		if !complete && !decoder.done {
+		if !complete && (!decoder.done || !produced) {
 			if flush() {
 				yield(ai.Delta{}, fail.WrapStream(io.ErrUnexpectedEOF))
 			}

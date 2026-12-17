@@ -85,25 +85,91 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 		thought := false
 		var terminalErr error
 
+		// Track parts that already emitted non-empty text or refusal so .done /
+		// output_item.done / response.completed fallbacks recover non-delta
+		// gateways without duplicating streamed text.
+		textStreamed := newPartTracker()
+		refusalStreamed := newPartTracker()
+		emitMessage := func(outputIndex int64, msg wire.ResponseOutputMessage) bool {
+			for ci, part := range msg.Content {
+				switch part.Type {
+				case "output_text":
+					if part.Text != "" && !textStreamed.seen(msg.ID, outputIndex, int64(ci)) {
+						textStreamed.mark(msg.ID, outputIndex, int64(ci))
+						if !yield(ai.Delta{Block: ai.TextBlock(part.Text)}, nil) {
+							return false
+						}
+					}
+				case "refusal":
+					if part.Refusal != "" && !refusalStreamed.seen(msg.ID, outputIndex, int64(ci)) {
+						refusalStreamed.mark(msg.ID, outputIndex, int64(ci))
+						refused = true
+						if !yield(ai.Delta{Block: ai.TextBlock(part.Refusal), StopReason: ai.StopRefusal}, nil) {
+							return false
+						}
+					}
+				}
+			}
+			return true
+		}
+		emitCompletedMessages := func(resp wire.Response) bool {
+			for oi, item := range resp.Output {
+				if item.Type == "message" && !emitMessage(int64(oi), item.AsMessage()) {
+					return false
+				}
+			}
+			return true
+		}
+
 	events:
 		for stream.Next() {
 			event := stream.Current()
 
 			switch event.Type {
 			case "response.output_text.delta":
-				if !yield(ai.Delta{Block: ai.TextBlock(event.AsResponseOutputTextDelta().Delta)}, nil) {
+				delta := event.AsResponseOutputTextDelta()
+				if delta.Delta != "" {
+					textStreamed.mark(delta.ItemID, delta.OutputIndex, delta.ContentIndex)
+				}
+				if !yield(ai.Delta{Block: ai.TextBlock(delta.Delta)}, nil) {
 					return
+				}
+
+			case "response.output_text.done":
+				done := event.AsResponseOutputTextDone()
+				if done.Text != "" && !textStreamed.seen(done.ItemID, done.OutputIndex, done.ContentIndex) {
+					textStreamed.mark(done.ItemID, done.OutputIndex, done.ContentIndex)
+					if !yield(ai.Delta{Block: ai.TextBlock(done.Text)}, nil) {
+						return
+					}
 				}
 
 			case "response.refusal.delta":
 				// A refusal is an answer, not a failure: the text is what the
 				// model produced, and the stop reason is what says it declined.
+				delta := event.AsResponseRefusalDelta()
 				refused = true
+				if delta.Delta != "" {
+					refusalStreamed.mark(delta.ItemID, delta.OutputIndex, delta.ContentIndex)
+				}
 				if !yield(ai.Delta{
-					Block:      ai.TextBlock(event.AsResponseRefusalDelta().Delta),
+					Block:      ai.TextBlock(delta.Delta),
 					StopReason: ai.StopRefusal,
 				}, nil) {
 					return
+				}
+
+			case "response.refusal.done":
+				done := event.AsResponseRefusalDone()
+				if done.Refusal != "" && !refusalStreamed.seen(done.ItemID, done.OutputIndex, done.ContentIndex) {
+					refused = true
+					refusalStreamed.mark(done.ItemID, done.OutputIndex, done.ContentIndex)
+					if !yield(ai.Delta{
+						Block:      ai.TextBlock(done.Refusal),
+						StopReason: ai.StopRefusal,
+					}, nil) {
+						return
+					}
 				}
 
 			case "response.reasoning_summary_part.added":
@@ -147,8 +213,13 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				}
 
 			case "response.output_item.done":
-				item := event.AsResponseOutputItemDone().Item
+				done := event.AsResponseOutputItemDone()
+				item := done.Item
 				switch item.Type {
+				case "message":
+					if !emitMessage(done.OutputIndex, item.AsMessage()) {
+						return
+					}
 				case "reasoning":
 					if reasoning, ok := extractReasoningItem(item); ok {
 						if !yield(ai.Delta{Block: ai.ReasoningBlock(reasoning)}, nil) {
@@ -170,6 +241,9 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 			case "response.completed":
 				resp := event.AsResponseCompleted().Response
 				complete = true
+				if !emitCompletedMessages(resp) {
+					return
+				}
 				// A Responses-compatible endpoint that emits only this event
 				// says which outcome it means in the status.
 				switch resp.Status {
@@ -198,6 +272,9 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				// Incomplete and failed are event types of their own, not a
 				// status inside response.completed.
 				resp := event.AsResponseIncomplete().Response
+				if !emitCompletedMessages(resp) {
+					return
+				}
 				if !yield(finalDelta(resp, incompleteStop(resp)), nil) {
 					return
 				}
@@ -233,6 +310,52 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 		case !complete:
 			yield(ai.Delta{}, fail.WrapStream(io.ErrUnexpectedEOF))
 		}
+	}
+}
+
+// partTracker remembers which message parts have already emitted non-empty
+// text or refusal. Tracking by item_id (when present) as well as
+// (output_index, content_index) prevents duplicate output when a gateway omits
+// an earlier reasoning item from response.completed.response.output (shifting
+// slice indices) without suppressing distinct messages that share index 0.
+type partTracker struct {
+	byItem      map[itemPartKey]bool
+	byIndex     map[indexPartKey]bool
+	byIndexNoID map[indexPartKey]bool
+}
+
+type itemPartKey struct {
+	itemID  string
+	content int64
+}
+
+type indexPartKey struct {
+	output, content int64
+}
+
+func newPartTracker() partTracker {
+	return partTracker{
+		byItem:      make(map[itemPartKey]bool),
+		byIndex:     make(map[indexPartKey]bool),
+		byIndexNoID: make(map[indexPartKey]bool),
+	}
+}
+
+func (p partTracker) seen(itemID string, outputIndex, contentIndex int64) bool {
+	idx := indexPartKey{output: outputIndex, content: contentIndex}
+	if itemID != "" {
+		return p.byItem[itemPartKey{itemID: itemID, content: contentIndex}] || p.byIndexNoID[idx]
+	}
+	return p.byIndex[idx]
+}
+
+func (p partTracker) mark(itemID string, outputIndex, contentIndex int64) {
+	idx := indexPartKey{output: outputIndex, content: contentIndex}
+	p.byIndex[idx] = true
+	if itemID != "" {
+		p.byItem[itemPartKey{itemID: itemID, content: contentIndex}] = true
+	} else {
+		p.byIndexNoID[idx] = true
 	}
 }
 

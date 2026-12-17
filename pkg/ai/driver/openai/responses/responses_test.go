@@ -600,3 +600,107 @@ func TestReasoningSummaryPartsAreSeparated(t *testing.T) {
 		t.Errorf("thinking = %q, want %q", thinking.String(), want)
 	}
 }
+
+// Responses-compatible gateways occasionally deliver finalized text or refusal
+// only in .done / output_item.done / response.completed without preceding delta
+// events. Recover those without duplicating normally streamed deltas.
+func TestNonDeltaTextAndRefusalFallbacksAreRecovered(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		events   []string
+		wantText string
+		wantStop ai.StopReason
+	}{
+		{
+			name: "output_text.done without deltas",
+			events: []string{
+				`{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"summary from done"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"summary from done"}]}}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"summary from done"}]}]}}`,
+			},
+			wantText: "summary from done",
+			wantStop: ai.StopEndTurn,
+		},
+		{
+			name: "output_item.done message without deltas or output_text.done",
+			events: []string{
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"summary from item"}]}}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"summary from item"}]}]}}`,
+			},
+			wantText: "summary from item",
+			wantStop: ai.StopEndTurn,
+		},
+		{
+			name: "response.completed output message only",
+			events: []string{
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"summary from completed"}]}]}}`,
+			},
+			wantText: "summary from completed",
+			wantStop: ai.StopEndTurn,
+		},
+		{
+			name: "refusal.done without deltas",
+			events: []string{
+				`{"type":"response.refusal.done","item_id":"msg_1","output_index":0,"content_index":0,"refusal":"cannot comply"}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"cannot comply"}]}]}}`,
+			},
+			wantText: "cannot comply",
+			wantStop: ai.StopRefusal,
+		},
+		{
+			name: "streamed deltas are never duplicated by done or completed",
+			events: []string{
+				`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello "}`,
+				`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"world"}`,
+				`{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"hello world"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello world"}]}}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello world"}]}]}}`,
+			},
+			wantText: "hello world",
+			wantStop: ai.StopEndTurn,
+		},
+		{
+			name: "empty priming delta does not suppress output_text.done fallback",
+			events: []string{
+				`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":""}`,
+				`{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"recovered after empty delta"}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered after empty delta"}]}]}}`,
+			},
+			wantText: "recovered after empty delta",
+			wantStop: ai.StopEndTurn,
+		},
+		{
+			name: "empty priming refusal delta does not suppress refusal.done fallback",
+			events: []string{
+				`{"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":""}`,
+				`{"type":"response.refusal.done","item_id":"msg_1","output_index":0,"content_index":0,"refusal":"refused after empty delta"}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"refused after empty delta"}]}]}}`,
+			},
+			wantText: "refused after empty delta",
+			wantStop: ai.StopRefusal,
+		},
+		{
+			name: "shifted output index in response.completed does not duplicate streamed item",
+			events: []string{
+				`{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":"no duplicate"}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"no duplicate"}]}]}}`,
+			},
+			wantText: "no duplicate",
+			wantStop: ai.StopEndTurn,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := sse(t, tc.events...)
+			deltas, err := collect(t, driverFor(t, ai.Config{Model: ai.Model{BaseURL: s.URL}}))
+			if err != nil {
+				t.Fatalf("stream: %v", err)
+			}
+			if got := text(deltas); got != tc.wantText {
+				t.Errorf("text = %q, want %q", got, tc.wantText)
+			}
+			if got := stopReason(deltas); got != tc.wantStop {
+				t.Errorf("stop reason = %q, want %q", got, tc.wantStop)
+			}
+		})
+	}
+}

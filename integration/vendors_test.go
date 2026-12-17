@@ -516,7 +516,7 @@ func TestAReasoningTurnCanBeReplayedWhereTheEndpointTakesItBack(t *testing.T) {
 				_, _ = r.Body.Read(raw)
 				_ = json.Unmarshal(raw, &body)
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+				_, _ = fmt.Fprint(w, `data: {"id":"1","model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 			}))
 			defer server.Close()
 

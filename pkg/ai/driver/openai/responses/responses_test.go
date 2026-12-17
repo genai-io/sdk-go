@@ -659,6 +659,35 @@ func TestNonDeltaTextAndRefusalFallbacksAreRecovered(t *testing.T) {
 			wantText: "hello world",
 			wantStop: ai.StopEndTurn,
 		},
+		{
+			name: "empty priming delta does not suppress output_text.done fallback",
+			events: []string{
+				`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":""}`,
+				`{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"recovered after empty delta"}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered after empty delta"}]}]}}`,
+			},
+			wantText: "recovered after empty delta",
+			wantStop: ai.StopEndTurn,
+		},
+		{
+			name: "empty priming refusal delta does not suppress refusal.done fallback",
+			events: []string{
+				`{"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":""}`,
+				`{"type":"response.refusal.done","item_id":"msg_1","output_index":0,"content_index":0,"refusal":"refused after empty delta"}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"refused after empty delta"}]}]}}`,
+			},
+			wantText: "refused after empty delta",
+			wantStop: ai.StopRefusal,
+		},
+		{
+			name: "shifted output index in response.completed does not duplicate streamed item",
+			events: []string{
+				`{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":"no duplicate"}`,
+				`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"no duplicate"}]}]}}`,
+			},
+			wantText: "no duplicate",
+			wantStop: ai.StopEndTurn,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := sse(t, tc.events...)

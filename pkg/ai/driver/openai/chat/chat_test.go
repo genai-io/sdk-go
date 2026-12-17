@@ -420,13 +420,32 @@ func TestDoneRemainsTerminalAfterTrailingEvents(t *testing.T) {
 // or any content/tool fragment dropped the turn silently; surfacing
 // ErrUnexpectedEOF lets the agent loop retry instead of treating it as end_turn.
 func TestEmptyDoneWithoutFinishReasonIsAnUnexpectedEOF(t *testing.T) {
-	s := sse(t, "[DONE]")
-	_, err := collect(t, context.Background(), driverFor(t, ai.Config{Model: ai.Model{BaseURL: s.URL}}))
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
-	}
-	if !ai.IsKind(err, ai.KindNetwork) || !ai.IsRetryable(err) {
-		t.Fatalf("err = %v, want retryable KindNetwork", err)
+	for _, tc := range []struct {
+		name   string
+		events []string
+	}{
+		{
+			name:   "bare done",
+			events: []string{"[DONE]"},
+		},
+		{
+			name: "role-only header chunk then done",
+			events: []string{
+				`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
+				"[DONE]",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := sse(t, tc.events...)
+			_, err := collect(t, context.Background(), driverFor(t, ai.Config{Model: ai.Model{BaseURL: s.URL}}))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if !ai.IsKind(err, ai.KindNetwork) || !ai.IsRetryable(err) {
+				t.Fatalf("err = %v, want retryable KindNetwork", err)
+			}
+		})
 	}
 }
 

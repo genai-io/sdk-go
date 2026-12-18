@@ -2,144 +2,185 @@ package chat
 
 import (
 	"fmt"
-
-	sdk "github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/shared"
+	"maps"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
-	"github.com/genai-io/sdk-go/pkg/ai/driver/internal/jsoncompat"
 	"github.com/genai-io/sdk-go/pkg/ai/driver/openai/internal/oai"
 )
 
-func (d *driver) buildParams(req *ai.Request) sdk.ChatCompletionNewParams {
-	params := sdk.ChatCompletionNewParams{
-		Model:         d.model.ID,
-		Messages:      d.convertMessages(req),
-		StreamOptions: sdk.ChatCompletionStreamOptionsParam{IncludeUsage: sdk.Bool(true)},
+type chatMessage struct {
+	Role             string          `json:"role"`
+	Content          any             `json:"content,omitempty"`
+	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	ToolCalls        []toolCallParam `json:"tool_calls,omitempty"`
+	ReasoningContent *string         `json:"reasoning_content,omitempty"`
+}
+
+type contentPart struct {
+	Type     string       `json:"type"`
+	Text     string       `json:"text,omitempty"`
+	ImageURL *imageURLObj `json:"image_url,omitempty"`
+}
+
+type imageURLObj struct {
+	URL string `json:"url"`
+}
+
+type toolCallParam struct {
+	ID       string            `json:"id"`
+	Type     string            `json:"type"`
+	Function functionCallParam `json:"function"`
+}
+
+type functionCallParam struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type toolDefParam struct {
+	Type     string             `json:"type"`
+	Function functionDefPayload `json:"function"`
+}
+
+type functionDefPayload struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+type responseFormatParam struct {
+	Type       string           `json:"type"`
+	JSONSchema jsonSchemaConfig `json:"json_schema"`
+}
+
+type jsonSchemaConfig struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Schema      map[string]any `json:"schema"`
+	Strict      bool           `json:"strict"`
+}
+
+type namedToolChoice struct {
+	Type     string              `json:"type"`
+	Function namedToolChoiceFunc `json:"function"`
+}
+
+type namedToolChoiceFunc struct {
+	Name string `json:"name"`
+}
+
+func (d *driver) buildParams(req *ai.Request) map[string]any {
+	body := map[string]any{
+		"model":          d.model.ID,
+		"messages":       d.convertMessages(req),
+		"stream_options": map[string]any{"include_usage": true},
 	}
 	if req.MaxTokens > 0 {
-		params.MaxCompletionTokens = sdk.Int(int64(req.MaxTokens))
+		body["max_completion_tokens"] = req.MaxTokens
 	}
 	if req.Temperature != nil {
-		params.Temperature = sdk.Float(*req.Temperature)
+		body["temperature"] = *req.Temperature
 	}
 	if len(req.StopSequences) > 0 {
-		params.Stop = sdk.ChatCompletionNewParamsStopUnion{OfStringArray: req.StopSequences}
+		body["stop"] = req.StopSequences
 	}
 	if len(req.Tools) > 0 {
-		params.Tools = convertTools(req.Tools)
+		body["tools"] = convertTools(req.Tools)
 		if choice := toolChoice(req); choice != nil {
-			params.ToolChoice = *choice
+			body["tool_choice"] = choice
 		}
 	}
 	if schema := req.Schema; schema != nil {
-		if def := jsoncompat.PreserveNumbers(schema.DefinitionMap()); def != nil {
-			params.ResponseFormat = sdk.ChatCompletionNewParamsResponseFormatUnion{
-				OfJSONSchema: &shared.ResponseFormatJSONSchemaParam{
-					JSONSchema: shared.ResponseFormatJSONSchemaJSONSchemaParam{
-						Name:        schema.WireName(),
-						Description: sdk.String(schema.Description),
-						Schema:      def,
-						Strict:      sdk.Bool(schema.Strict),
-					},
+		if def := schema.DefinitionMap(); def != nil {
+			body["response_format"] = responseFormatParam{
+				Type: "json_schema",
+				JSONSchema: jsonSchemaConfig{
+					Name:        schema.WireName(),
+					Description: schema.Description,
+					Schema:      def,
+					Strict:      schema.Strict,
 				},
 			}
 		}
 	}
 	level, _ := d.model.ResolveLevel(req.Effort)
-	d.applyReasoning(&params, level)
-	// Caller and model sampling parameters land last so they can reach fields
-	// this driver does not model, and override the ones it does.
+	d.applyReasoning(body, level)
 	if len(req.SamplingParams) > 0 {
-		params.SetExtraFields(jsoncompat.PreserveNumbers(req.SamplingParams))
+		maps.Copy(body, req.SamplingParams)
 	}
-	return params
+	return body
 }
 
-// toolChoice maps the neutral constraint onto Chat Completions. A nil result
-// leaves the field off, which is the API's own default.
-func toolChoice(req *ai.Request) *sdk.ChatCompletionToolChoiceOptionUnionParam {
+func toolChoice(req *ai.Request) any {
 	switch name, forced := req.ToolChoice.Tool(); {
 	case forced:
-		return &sdk.ChatCompletionToolChoiceOptionUnionParam{
-			OfFunctionToolChoice: &sdk.ChatCompletionNamedToolChoiceParam{
-				Function: sdk.ChatCompletionNamedToolChoiceFunctionParam{Name: name},
-			},
+		return namedToolChoice{
+			Type:     "function",
+			Function: namedToolChoiceFunc{Name: name},
 		}
 	case req.ToolChoice == ai.ToolChoiceNone:
-		return &sdk.ChatCompletionToolChoiceOptionUnionParam{OfAuto: sdk.Opt("none")}
+		return "none"
 	case req.ToolChoice == ai.ToolChoiceRequired:
-		return &sdk.ChatCompletionToolChoiceOptionUnionParam{OfAuto: sdk.Opt("required")}
+		return "required"
 	}
 	return nil
 }
 
-// applyReasoning writes the endpoint's reasoning switch into the request.
-func (d *driver) applyReasoning(params *sdk.ChatCompletionNewParams, level ai.ReasoningLevel) {
+func (d *driver) applyReasoning(body map[string]any, level ai.ReasoningLevel) {
 	if d.compat.Thinking == ai.ThinkingNone || level.Effort == ai.EffortDefault {
 		return
 	}
-	// on is whether the rung asks for any reasoning at all.
 	on := level.Value != "" || level.Budget > 0
 
 	switch d.compat.Thinking {
 	case ai.ThinkingEffort:
 		if on {
-			params.SetExtraFields(map[string]any{"reasoning_effort": level.Value})
+			body["reasoning_effort"] = level.Value
 		}
 
 	case ai.ThinkingEffortOrDisable:
 		if on {
-			params.SetExtraFields(map[string]any{"reasoning_effort": level.Value})
+			body["reasoning_effort"] = level.Value
 			return
 		}
-		// Reasoning is on by default here, so leaving the field out keeps it
-		// on: switching it off has to be explicit.
-		params.SetExtraFields(map[string]any{
-			"thinking": map[string]any{"type": "disabled"},
-		})
+		body["thinking"] = map[string]any{"type": "disabled"}
 
 	case ai.ThinkingType:
 		if on {
-			params.SetExtraFields(map[string]any{
-				"thinking": map[string]any{"type": level.Value},
-			})
+			body["thinking"] = map[string]any{"type": level.Value}
 		}
 
 	case ai.ThinkingEnableFlag:
 		if !on {
 			return
 		}
-		extra := map[string]any{"enable_thinking": true}
+		body["enable_thinking"] = true
 		if level.Budget > 0 {
-			extra["thinking_budget"] = level.Budget
+			body["thinking_budget"] = level.Budget
 		}
-		params.SetExtraFields(extra)
 
 	case ai.ThinkingReasoningObject:
 		if on {
-			params.SetExtraFields(map[string]any{
-				"reasoning": map[string]any{"effort": level.Value},
-			})
+			body["reasoning"] = map[string]any{"effort": level.Value}
 		}
 	}
 }
 
-func (d *driver) convertMessages(req *ai.Request) []sdk.ChatCompletionMessageParamUnion {
-	out := make([]sdk.ChatCompletionMessageParamUnion, 0, len(req.Messages)+1)
+func (d *driver) convertMessages(req *ai.Request) []chatMessage {
+	out := make([]chatMessage, 0, len(req.Messages)+1)
 
 	if req.System != "" {
-		out = append(out, sdk.SystemMessage(req.System))
+		out = append(out, chatMessage{Role: "system", Content: req.System})
 	}
 	for _, msg := range req.Messages {
 		if msg.Content.Has(ai.BlockToolResult) {
-			// Chat Completions carries one tool result per message, so a turn
-			// answering several calls expands into several messages.
 			for _, r := range msg.ToolResults() {
-				out = append(out, sdk.ToolMessage(r.Text(), r.ToolCallID))
+				out = append(out, chatMessage{
+					Role:       "tool",
+					ToolCallID: r.ToolCallID,
+					Content:    r.Text(),
+				})
 			}
-			// A tool message holds only text, so the images the tools returned
-			// follow in a user message that says whose they are.
 			if images := toolResultImages(msg.ToolResults()); len(images) > 0 {
 				out = append(out, d.userMessage(ai.Message{Role: ai.RoleUser, Content: images}))
 			}
@@ -171,79 +212,70 @@ func toolResultImages(results []ai.ToolResult) ai.Content {
 	return out
 }
 
-func (d *driver) userMessage(msg ai.Message) sdk.ChatCompletionMessageParamUnion {
+func (d *driver) userMessage(msg ai.Message) chatMessage {
 	if !msg.Content.HasImages() && (d.compat.FlattenUserText || !oai.HasMultipleTextBlocks(msg.Content)) {
-		return sdk.UserMessage(msg.Content.Text())
+		return chatMessage{Role: "user", Content: msg.Content.Text()}
 	}
-	parts := make([]sdk.ChatCompletionContentPartUnionParam, 0, len(msg.Content))
+	parts := make([]contentPart, 0, len(msg.Content))
 	for _, block := range msg.Content {
 		switch block.Type {
 		case ai.BlockText:
 			if block.Text == "" {
 				continue
 			}
-			parts = append(parts, sdk.ChatCompletionContentPartUnionParam{
-				OfText: &sdk.ChatCompletionContentPartTextParam{Text: block.Text},
-			})
+			parts = append(parts, contentPart{Type: "text", Text: block.Text})
 		case ai.BlockImage:
 			if block.Image == nil {
 				continue
 			}
-			parts = append(parts, sdk.ChatCompletionContentPartUnionParam{
-				OfImageURL: &sdk.ChatCompletionContentPartImageParam{
-					ImageURL: sdk.ChatCompletionContentPartImageImageURLParam{
-						URL: oai.DataURI(block.Image.MediaType, block.Image.Data),
-					},
-				},
+			parts = append(parts, contentPart{
+				Type:     "image_url",
+				ImageURL: &imageURLObj{URL: oai.DataURI(block.Image.MediaType, block.Image.Data)},
 			})
 		}
 	}
-	return sdk.UserMessage(parts)
+	return chatMessage{Role: "user", Content: parts}
 }
 
-func (d *driver) assistantMessage(msg ai.Message) sdk.ChatCompletionMessageParamUnion {
-	var param sdk.ChatCompletionAssistantMessageParam
+func (d *driver) assistantMessage(msg ai.Message) chatMessage {
+	out := chatMessage{Role: "assistant"}
 	if text := msg.Content.Text(); text != "" {
-		param.Content.OfString = sdk.Opt(text)
+		out.Content = text
 	}
 	if calls := msg.ToolCalls(); len(calls) > 0 {
-		param.ToolCalls = convertToolCalls(calls)
+		out.ToolCalls = convertToolCalls(calls)
 	}
 	if d.compat.ReasoningContent {
-		// The field has to be present even when empty; these endpoints reject
-		// a thinking-enabled turn whose assistant history omits it.
-		param.SetExtraFields(map[string]any{"reasoning_content": msg.Content.Thinking()})
+		thinking := msg.Content.Thinking()
+		out.ReasoningContent = &thinking
 	}
-	return sdk.ChatCompletionMessageParamUnion{OfAssistant: &param}
+	return out
 }
 
-func convertToolCalls(calls []ai.ToolCall) []sdk.ChatCompletionMessageToolCallUnionParam {
-	out := make([]sdk.ChatCompletionMessageToolCallUnionParam, len(calls))
+func convertToolCalls(calls []ai.ToolCall) []toolCallParam {
+	out := make([]toolCallParam, len(calls))
 	for i, tc := range calls {
-		out[i] = sdk.ChatCompletionMessageToolCallUnionParam{
-			OfFunction: &sdk.ChatCompletionMessageFunctionToolCallParam{
-				ID: tc.ID,
-				Function: sdk.ChatCompletionMessageFunctionToolCallFunctionParam{
-					Name:      tc.Name,
-					Arguments: tc.Input,
-				},
+		out[i] = toolCallParam{
+			ID:   tc.ID,
+			Type: "function",
+			Function: functionCallParam{
+				Name:      tc.Name,
+				Arguments: tc.Input,
 			},
 		}
 	}
 	return out
 }
 
-func convertTools(tools []ai.Schema) []sdk.ChatCompletionToolUnionParam {
-	out := make([]sdk.ChatCompletionToolUnionParam, 0, len(tools))
+func convertTools(tools []ai.Schema) []toolDefParam {
+	out := make([]toolDefParam, 0, len(tools))
 	for _, t := range tools {
-		params := sdk.FunctionParameters(jsoncompat.PreserveNumbers(t.DefinitionMap()))
-		out = append(out, sdk.ChatCompletionToolUnionParam{
-			OfFunction: &sdk.ChatCompletionFunctionToolParam{
-				Function: sdk.FunctionDefinitionParam{
-					Name:        t.Name,
-					Description: sdk.String(t.Description),
-					Parameters:  params,
-				},
+		out = append(out, toolDefParam{
+			Type: "function",
+			Function: functionDefPayload{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.DefinitionMap(),
 			},
 		})
 	}

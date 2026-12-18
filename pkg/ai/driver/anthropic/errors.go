@@ -3,15 +3,14 @@ package anthropic
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"strings"
-
-	sdk "github.com/anthropics/anthropic-sdk-go"
 
 	"github.com/genai-io/sdk-go/pkg/ai/driver/internal/errs"
 )
 
-// errorEnvelope is how this protocol reports a failure:
-// {"type":"error","error":{"type":"invalid_request_error","message":"…"}}.
 type errorEnvelope struct {
 	Error struct {
 		Type    string `json:"type"`
@@ -19,28 +18,36 @@ type errorEnvelope struct {
 	} `json:"error"`
 }
 
-// details reads a failure out of the SDK's error type. The body is parsed
-// rather than taken from the SDK's Error method, which renders the request
-// line, status, request ID and raw JSON at once and still leaves the error
-// type — what prompt_too_long arrives as — unread.
-func details(err error) errs.Details {
-	var apiErr *sdk.Error
-	if !errors.As(err, &apiErr) {
-		return errs.Details{}
+type statusError struct{ errs.Details }
+
+func (e *statusError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("%s: %s", e.Code, e.Message)
 	}
-	raw := apiErr.RawJSON()
+	return e.Message
+}
+
+func readAPIError(res *http.Response) error {
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	var envelope errorEnvelope
-	_ = json.Unmarshal([]byte(raw), &envelope)
+	_ = json.Unmarshal(raw, &envelope)
 
 	message := strings.TrimSpace(envelope.Error.Message)
 	if message == "" {
-		// A body that would not parse still says more than an empty string.
-		message = strings.TrimSpace(raw)
+		message = strings.TrimSpace(string(raw))
 	}
-	return errs.Details{
-		Status:   apiErr.StatusCode,
+	return &statusError{errs.Details{
+		Status:   res.StatusCode,
 		Code:     envelope.Error.Type,
 		Message:  message,
-		Response: apiErr.Response,
+		Response: res,
+	}}
+}
+
+func details(err error) errs.Details {
+	var se *statusError
+	if errors.As(err, &se) {
+		return se.Details
 	}
+	return errs.Details{}
 }

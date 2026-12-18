@@ -1,125 +1,166 @@
 package responses
 
 import (
-	sdk "github.com/openai/openai-go/v3"
-	wire "github.com/openai/openai-go/v3/responses"
-	"github.com/openai/openai-go/v3/shared"
+	"maps"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
-	"github.com/genai-io/sdk-go/pkg/ai/driver/internal/jsoncompat"
 	"github.com/genai-io/sdk-go/pkg/ai/driver/openai/internal/oai"
 )
 
-func (d *driver) buildParams(req *ai.Request) wire.ResponseNewParams {
-	params := wire.ResponseNewParams{
-		Model: d.model.ID,
-		Input: wire.ResponseNewParamsInputUnion{OfInputItemList: d.convertInput(req)},
+type reasoningParamConfig struct {
+	Effort  string `json:"effort,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+type textConfigParam struct {
+	Format jsonSchemaFormatParam `json:"format"`
+}
+
+type jsonSchemaFormatParam struct {
+	Type        string         `json:"type"`
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Schema      map[string]any `json:"schema"`
+	Strict      bool           `json:"strict"`
+}
+
+type functionToolParam struct {
+	Type        string         `json:"type"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+type toolChoiceFuncParam struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+type inputMessageItem struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type inputContentPart struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+}
+
+type reasoningInputItem struct {
+	Type             string                 `json:"type"`
+	ID               string                 `json:"id"`
+	Summary          []reasoningSummaryPart `json:"summary"`
+	EncryptedContent string                 `json:"encrypted_content,omitempty"`
+}
+
+type reasoningSummaryPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type functionCallInputItem struct {
+	Type      string `json:"type"`
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type functionCallOutputInputItem struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	Output any    `json:"output"`
+}
+
+func (d *driver) buildParams(req *ai.Request) map[string]any {
+	body := map[string]any{
+		"model": d.model.ID,
+		"input": d.convertInput(req),
+		"store": false,
 	}
 	if req.System != "" {
-		params.Instructions = sdk.Opt(req.System)
+		body["instructions"] = req.System
 	}
 	if req.Temperature != nil {
-		params.Temperature = sdk.Opt(*req.Temperature)
+		body["temperature"] = *req.Temperature
 	}
 	if req.MaxTokens > 0 && !d.compat.NoMaxOutputTokens {
-		params.MaxOutputTokens = sdk.Opt(int64(req.MaxTokens))
+		body["max_output_tokens"] = req.MaxTokens
 	}
-	// The whole conversation is replayed every turn, so nothing is stored
-	// server-side; a reasoning model's working comes back encrypted instead,
-	// to be replayed with the rest.
-	params.Store = sdk.Bool(false)
 	if len(d.model.Reasoning) > 0 {
-		params.Include = []wire.ResponseIncludable{
-			wire.ResponseIncludableReasoningEncryptedContent,
-		}
+		body["include"] = []string{"reasoning.encrypted_content"}
 	}
-	// The rung's value is the literal reasoning.effort wants — "none" for off,
-	// through to "xhigh" and "max" where the model offers them. An empty value
-	// leaves the parameter off entirely.
 	if level, ok := d.model.ResolveLevel(req.Effort); ok && level.Value != "" {
-		params.Reasoning = shared.ReasoningParam{
-			Effort:  shared.ReasoningEffort(level.Value),
-			Summary: shared.ReasoningSummaryAuto,
+		body["reasoning"] = reasoningParamConfig{
+			Effort:  level.Value,
+			Summary: "auto",
 		}
 	}
 	if choice := toolChoice(req); choice != nil {
-		params.ToolChoice = *choice
+		body["tool_choice"] = choice
 	}
 	if schema := req.Schema; schema != nil {
-		if def := jsoncompat.PreserveNumbers(schema.DefinitionMap()); def != nil {
-			params.Text.Format = wire.ResponseFormatTextConfigUnionParam{
-				OfJSONSchema: &wire.ResponseFormatTextJSONSchemaConfigParam{
+		if def := schema.DefinitionMap(); def != nil {
+			body["text"] = textConfigParam{
+				Format: jsonSchemaFormatParam{
+					Type:        "json_schema",
 					Name:        schema.WireName(),
-					Description: sdk.String(schema.Description),
+					Description: schema.Description,
 					Schema:      def,
-					Strict:      sdk.Bool(schema.Strict),
+					Strict:      schema.Strict,
 				},
 			}
 		}
 	}
-	// A long retention is the caller asking to pay more per write for a cache
-	// that survives between turns; an endpoint that rejects the field falls
-	// back to its default rather than failing.
 	if req.CacheRetention == ai.CacheLong && !d.compat.NoLongCacheRetention {
-		params.PromptCacheRetention = wire.ResponseNewParamsPromptCacheRetention24h
+		body["prompt_cache_retention"] = "24h"
 	}
 	if len(req.Tools) > 0 {
-		tools := make([]wire.ToolUnionParam, len(req.Tools))
+		tools := make([]functionToolParam, len(req.Tools))
 		for i, t := range req.Tools {
-			tools[i] = wire.ToolUnionParam{
-				OfFunction: &wire.FunctionToolParam{
-					Name:        t.Name,
-					Description: sdk.Opt(t.Description),
-					Parameters:  jsoncompat.PreserveNumbers(t.DefinitionMap()),
-				},
+			tools[i] = functionToolParam{
+				Type:        "function",
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.DefinitionMap(),
 			}
 		}
-		params.Tools = tools
+		body["tools"] = tools
 	}
-	// Extension fields land last so they can deliberately override normalized
-	// fields, matching the Chat Completions driver's escape-hatch semantics.
 	if len(req.SamplingParams) > 0 {
-		params.SetExtraFields(jsoncompat.PreserveNumbers(req.SamplingParams))
+		maps.Copy(body, req.SamplingParams)
 	}
-	return params
+	return body
 }
 
-// toolChoice maps the neutral constraint onto the Responses union. A nil
-// result leaves the field off, which is the API's own default.
-func toolChoice(req *ai.Request) *wire.ResponseNewParamsToolChoiceUnion {
+func toolChoice(req *ai.Request) any {
 	switch name, forced := req.ToolChoice.Tool(); {
 	case forced:
-		return &wire.ResponseNewParamsToolChoiceUnion{
-			OfFunctionTool: &wire.ToolChoiceFunctionParam{Name: name},
-		}
+		return toolChoiceFuncParam{Type: "function", Name: name}
 	case req.ToolChoice == ai.ToolChoiceNone:
-		return &wire.ResponseNewParamsToolChoiceUnion{OfToolChoiceMode: sdk.Opt(wire.ToolChoiceOptionsNone)}
+		return "none"
 	case req.ToolChoice == ai.ToolChoiceRequired:
-		return &wire.ResponseNewParamsToolChoiceUnion{OfToolChoiceMode: sdk.Opt(wire.ToolChoiceOptionsRequired)}
+		return "required"
 	}
 	return nil
 }
 
-func (d *driver) convertInput(req *ai.Request) wire.ResponseInputParam {
-	items := make(wire.ResponseInputParam, 0, len(req.Messages)+1)
+func (d *driver) convertInput(req *ai.Request) []any {
+	items := make([]any, 0, len(req.Messages)+1)
 
 	for _, msg := range req.Messages {
-		role := wire.EasyInputMessageRoleUser
+		role := "user"
 		if msg.Role == ai.RoleAssistant {
-			role = wire.EasyInputMessageRoleAssistant
+			role = "assistant"
 		}
 
-		// Text and image blocks share one wire message while semantic items are
-		// separate. Flush each contiguous run so no block crosses or moves past
-		// a reasoning/tool item.
 		var message ai.Content
 		flushMessage := func() {
 			if len(message) == 0 {
 				return
 			}
-			items = append(items, wire.ResponseInputItemUnionParam{
-				OfMessage: d.messageParam(role, message),
-			})
+			items = append(items, d.messageParam(role, message))
 			message = nil
 		}
 		for _, block := range msg.Content {
@@ -129,27 +170,27 @@ func (d *driver) convertInput(req *ai.Request) wire.ResponseInputParam {
 			case ai.BlockReasoning:
 				flushMessage()
 				if block.Reasoning != nil && block.Reasoning.EncryptedContent != "" {
-					items = append(items, wire.ResponseInputItemUnionParam{OfReasoning: reasoningParam(*block.Reasoning)})
+					items = append(items, reasoningParam(*block.Reasoning))
 				}
 			case ai.BlockToolCall:
 				flushMessage()
 				if block.ToolCall != nil {
 					tc := block.ToolCall
-					items = append(items, wire.ResponseInputItemUnionParam{
-						OfFunctionCall: &wire.ResponseFunctionToolCallParam{
-							CallID: tc.ID, Name: tc.Name, Arguments: tc.Input,
-						},
+					items = append(items, functionCallInputItem{
+						Type:      "function_call",
+						CallID:    tc.ID,
+						Name:      tc.Name,
+						Arguments: tc.Input,
 					})
 				}
 			case ai.BlockToolResult:
 				flushMessage()
 				if block.ToolResult != nil {
 					r := block.ToolResult
-					items = append(items, wire.ResponseInputItemUnionParam{
-						OfFunctionCallOutput: &wire.ResponseInputItemFunctionCallOutputParam{
-							CallID: sdk.Opt(r.ToolCallID),
-							Output: toolOutput(r),
-						},
+					items = append(items, functionCallOutputInputItem{
+						Type:   "function_call_output",
+						CallID: r.ToolCallID,
+						Output: toolOutput(r),
 					})
 				}
 			}
@@ -159,73 +200,63 @@ func (d *driver) convertInput(req *ai.Request) wire.ResponseInputParam {
 	return items
 }
 
-// toolOutput is what a tool produced, in the form this protocol takes it: a
-// string, unless the tool returned something to look at, which only the item
-// list can carry.
-func toolOutput(r *ai.ToolResult) wire.ResponseInputItemFunctionCallOutputOutputUnionParam {
+func toolOutput(r *ai.ToolResult) any {
 	if !r.Content.HasImages() {
-		return wire.ResponseInputItemFunctionCallOutputOutputUnionParam{OfString: sdk.Opt(r.Text())}
+		return r.Text()
 	}
-	items := make(wire.ResponseFunctionCallOutputItemListParam, 0, len(r.Content))
+	items := make([]inputContentPart, 0, len(r.Content))
 	for _, block := range r.Content {
 		switch block.Type {
 		case ai.BlockText:
 			if block.Text != "" {
-				items = append(items, wire.ResponseFunctionCallOutputItemUnionParam{
-					OfInputText: &wire.ResponseInputTextContentParam{Text: block.Text},
-				})
+				items = append(items, inputContentPart{Type: "input_text", Text: block.Text})
 			}
 		case ai.BlockImage:
 			if block.Image != nil {
-				items = append(items, wire.ResponseFunctionCallOutputItemUnionParam{
-					OfInputImage: &wire.ResponseInputImageContentParam{
-						ImageURL: sdk.Opt(oai.DataURI(block.Image.MediaType, block.Image.Data)),
-					},
+				items = append(items, inputContentPart{
+					Type:     "input_image",
+					ImageURL: oai.DataURI(block.Image.MediaType, block.Image.Data),
 				})
 			}
 		}
 	}
-	return wire.ResponseInputItemFunctionCallOutputOutputUnionParam{
-		OfResponseFunctionCallOutputItemArray: items,
-	}
+	return items
 }
 
-func (d *driver) messageParam(role wire.EasyInputMessageRole, content ai.Content) *wire.EasyInputMessageParam {
-	param := &wire.EasyInputMessageParam{Role: role}
-	textParts := role == wire.EasyInputMessageRoleUser && !d.compat.FlattenUserText && oai.HasMultipleTextBlocks(content)
+func (d *driver) messageParam(role string, content ai.Content) inputMessageItem {
+	textParts := role == "user" && !d.compat.FlattenUserText && oai.HasMultipleTextBlocks(content)
 	if !content.HasImages() && !textParts {
-		param.Content = wire.EasyInputMessageContentUnionParam{OfString: sdk.Opt(content.Text())}
-		return param
+		return inputMessageItem{Role: role, Content: content.Text()}
 	}
-	list := make(wire.ResponseInputMessageContentListParam, 0, len(content))
+	list := make([]inputContentPart, 0, len(content))
 	for _, block := range content {
 		switch block.Type {
 		case ai.BlockText:
 			if block.Text != "" {
-				list = append(list, wire.ResponseInputContentParamOfInputText(block.Text))
+				list = append(list, inputContentPart{Type: "input_text", Text: block.Text})
 			}
 		case ai.BlockImage:
 			if block.Image != nil {
-				list = append(list, wire.ResponseInputContentUnionParam{OfInputImage: &wire.ResponseInputImageParam{
-					Detail:   wire.ResponseInputImageDetailAuto,
-					ImageURL: sdk.String(oai.DataURI(block.Image.MediaType, block.Image.Data)),
-				}})
+				list = append(list, inputContentPart{
+					Type:     "input_image",
+					Detail:   "auto",
+					ImageURL: oai.DataURI(block.Image.MediaType, block.Image.Data),
+				})
 			}
 		}
 	}
-	param.Content = wire.EasyInputMessageContentUnionParam{OfInputItemContentList: list}
-	return param
+	return inputMessageItem{Role: role, Content: list}
 }
 
-// reasoningParam echoes a reasoning item from an earlier turn back.
-func reasoningParam(r ai.ReasoningItem) *wire.ResponseReasoningItemParam {
-	p := &wire.ResponseReasoningItemParam{
+func reasoningParam(r ai.ReasoningItem) reasoningInputItem {
+	p := reasoningInputItem{
+		Type:             "reasoning",
 		ID:               r.ID,
-		EncryptedContent: sdk.Opt(r.EncryptedContent),
-		Summary:          []wire.ResponseReasoningItemSummaryParam{},
+		EncryptedContent: r.EncryptedContent,
+		Summary:          []reasoningSummaryPart{},
 	}
 	if r.Summary != "" {
-		p.Summary = []wire.ResponseReasoningItemSummaryParam{{Text: r.Summary}}
+		p.Summary = []reasoningSummaryPart{{Type: "summary_text", Text: r.Summary}}
 	}
 	return p
 }

@@ -32,9 +32,9 @@
 // A directory that groups rather than implements earns its place when it
 // scopes an internal package to exactly the code allowed to use it. openai/
 // holds two protocols because OpenAI defines two, and openai/internal/oai holds
-// what they share — the client, the shape of an error from the SDK they both
-// use, the framing of an inline image. The compiler, not a convention, is what
-// keeps the Anthropic and Gemini drivers out of it.
+// what they share — the HTTP client, error decoding, and inline image framing.
+// The compiler, not a convention, is what keeps the Anthropic and Gemini
+// drivers out of it.
 //
 // internal/errs is the same move one directory up. Turning a failure into an
 // ai.Error is identical everywhere once the protocol's own error type has been
@@ -43,9 +43,10 @@
 //
 // A protocol served from somebody else's cloud is a deployment, not a protocol.
 // anthropic/vertex speaks Anthropic Messages, calls into package anthropic for
-// every line of translation, and takes even its Google authentication from
-// Anthropic's own SDK. It is a subpackage of the protocol it speaks, so that
-// importing anthropic does not drag in a cloud credential stack.
+// every line of translation, and layers Google Application Default Credentials
+// and Vertex URL/body rewriting on the HTTP transport. It is a subpackage of
+// the protocol it speaks, so that importing anthropic does not drag in a cloud
+// credential stack.
 //
 // # Before adding a package here
 //

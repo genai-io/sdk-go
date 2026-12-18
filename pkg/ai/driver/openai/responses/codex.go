@@ -7,11 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/openai/openai-go/v3/option"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
 )
@@ -156,7 +155,7 @@ func (d *driver) codexModels(ctx context.Context) ([]ai.Model, error) {
 			} `json:"supported_reasoning_levels"`
 		} `json:"models"`
 	}
-	err := d.client.Get(ctx, "models", nil, &listing, option.WithQuery("client_version", version))
+	err := d.client.GetJSON(ctx, "models", url.Values{"client_version": {version}}, &listing)
 	if err != nil {
 		return nil, fail.Wrap(err)
 	}

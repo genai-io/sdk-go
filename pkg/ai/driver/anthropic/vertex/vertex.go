@@ -4,19 +4,27 @@
 package vertex
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 
-	"github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/anthropics/anthropic-sdk-go/vertex"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
 	"github.com/genai-io/sdk-go/pkg/ai/driver/anthropic"
 )
 
-// name is the driver's identifier.
-const name = string(ai.APIAnthropicVertex)
+const (
+	name               = string(ai.APIAnthropicVertex)
+	cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
+	vertexVersion      = "vertex-2023-10-16"
+)
 
 func init() { ai.RegisterAPI(ai.APIAnthropicVertex, New) }
 
@@ -30,40 +38,96 @@ func New(cfg ai.Config) (ai.Driver, error) {
 			Message: "no Google Cloud project: set Config.Vertex, or use auth.Config to read it from the environment",
 		}
 	}
+	project, region := cfg.Vertex.Project, cmp.Or(cfg.Vertex.Region, ai.VertexDefaultRegion)
 
-	// WithGoogleAuth resolves Application Default Credentials and installs the
-	// middleware that rewrites a Messages request into Vertex's shape. It
-	// reaches the network to mint a token, so a failure here is a credential
-	// problem, not a request one.
-	//
-	// The context is the process's own: the driver-factory seam carries none. A
-	// caller who needs one mints the credential and uses anthropic.NewDeployment.
-	auth, err := googleAuth(context.Background(), cmp.Or(cfg.Vertex.Region, ai.VertexDefaultRegion), cfg.Vertex.Project)
+	creds, err := google.FindDefaultCredentials(context.Background(), cloudPlatformScope)
 	if err != nil {
-		return nil, err
+		return nil, &ai.Error{
+			Driver:  name,
+			Kind:    ai.KindAuth,
+			Message: fmt.Sprintf("Google Application Default Credentials are unavailable: %v", err),
+		}
 	}
 
-	// The auth option goes first so the model's base URL and headers land over
-	// it. Its http.Client is the one part that cannot be layered — the Google
-	// token rides that transport — so a Config.HTTPClient is dropped instead.
-	cfg.HTTPClient = nil
-	return anthropic.NewDeployment(cfg, ai.APIAnthropicVertex, auth)
+	client := cmp.Or(cfg.HTTPClient, http.DefaultClient)
+	authed := *client
+	authed.Transport = &vertexTransport{
+		base: &oauth2.Transport{
+			Base:   client.Transport,
+			Source: creds.TokenSource,
+		},
+		project: project,
+		region:  region,
+	}
+	cfg.HTTPClient = &authed
+	cfg.APIKey = ""
+
+	return anthropic.NewDeployment(cfg, ai.APIAnthropicVertex, anthropic.WithDefaultBaseURL(baseURL(region)))
 }
 
-// googleAuth is split out so the failure has a classified error rather than a
-// bare one from the SDK.
-func googleAuth(ctx context.Context, region, project string) (opt option.RequestOption, err error) {
-	defer func() {
-		// WithGoogleAuth panics rather than returning when credentials cannot
-		// be found, which would take down a caller that was only enumerating
-		// providers.
-		if r := recover(); r != nil {
-			err = &ai.Error{
-				Driver:  name,
-				Kind:    ai.KindAuth,
-				Message: fmt.Sprintf("Google Application Default Credentials are unavailable: %v", r),
-			}
+func baseURL(region string) string {
+	switch region {
+	case ai.VertexDefaultRegion:
+		return "https://aiplatform.googleapis.com"
+	case "us":
+		return "https://aiplatform.us.rep.googleapis.com"
+	case "eu":
+		return "https://aiplatform.eu.rep.googleapis.com"
+	default:
+		return fmt.Sprintf("https://%s-aiplatform.googleapis.com", region)
+	}
+}
+
+type vertexTransport struct {
+	base    http.RoundTripper
+	project string
+	region  string
+}
+
+func (t *vertexTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	req := r.Clone(r.Context())
+	if req.Body != nil {
+		raw, err := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err != nil {
+			return nil, err
 		}
-	}()
-	return vertex.WithGoogleAuth(ctx, region, project), nil
+		var payload map[string]any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&payload); err == nil && payload != nil {
+			if _, ok := payload["anthropic_version"]; !ok {
+				payload["anthropic_version"] = vertexVersion
+			}
+			if req.Method == http.MethodPost {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/v1/messages"):
+					model, _ := payload["model"].(string)
+					stream, _ := payload["stream"].(bool)
+					delete(payload, "model")
+					specifier := "rawPredict"
+					if stream {
+						specifier = "streamRawPredict"
+					}
+					req.URL.Path = fmt.Sprintf("/v1/projects/%s/locations/%s/publishers/anthropic/models/%s:%s",
+						t.project, t.region, model, specifier)
+				case strings.HasSuffix(req.URL.Path, "/v1/messages/count_tokens"):
+					req.URL.Path = fmt.Sprintf("/v1/projects/%s/locations/%s/publishers/anthropic/models/count-tokens:rawPredict",
+						t.project, t.region)
+				}
+			}
+			rewritten, err := json.Marshal(payload)
+			if err != nil {
+				return nil, err
+			}
+			raw = rewritten
+		}
+		reader := bytes.NewReader(raw)
+		req.Body = io.NopCloser(reader)
+		req.ContentLength = int64(len(raw))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(raw)), nil
+		}
+	}
+	return t.base.RoundTrip(req)
 }

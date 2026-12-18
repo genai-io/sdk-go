@@ -2,21 +2,19 @@ package vertex
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/anthropics/anthropic-sdk-go/option"
-
 	"github.com/genai-io/sdk-go/pkg/ai"
 	"github.com/genai-io/sdk-go/pkg/ai/driver/anthropic"
 )
 
-// A missing project is caught before any credential is resolved, so it is what
-// a caller enumerating providers actually hits.
 func TestNewRefusesWhatItCannotDeploy(t *testing.T) {
 	model := ai.Model{ID: "claude-test", API: ai.APIAnthropicVertex}
 
@@ -31,9 +29,6 @@ func TestNewRefusesWhatItCannotDeploy(t *testing.T) {
 	})
 }
 
-// The driver names the protocol as the caller reached it. Reporting the direct
-// Anthropic API would send someone debugging a Vertex deployment to the wrong
-// console.
 func TestTheDeploymentReportsItsOwnName(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -66,8 +61,6 @@ func TestTheDeploymentReportsItsOwnName(t *testing.T) {
 	}
 }
 
-// The auth option carries a base URL of its own, and used to be applied last,
-// which silently threw away the caller's endpoint.
 func TestTheCallersEndpointOutranksTheDeploymentsOwn(t *testing.T) {
 	reached := make(chan string, 1)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,9 +72,7 @@ func TestTheCallersEndpointOutranksTheDeploymentsOwn(t *testing.T) {
 	}))
 	defer s.Close()
 
-	// Stands in for vertex.WithGoogleAuth, which likewise applies a base URL of
-	// the deployment's own.
-	deployment := option.WithBaseURL("https://global-aiplatform.googleapis.com/")
+	deployment := anthropic.WithDefaultBaseURL("https://global-aiplatform.googleapis.com/")
 
 	cfg := ai.Config{Model: ai.Model{BaseURL: s.URL, ID: "claude-test", API: ai.APIAnthropicVertex}}
 	d, err := anthropic.NewDeployment(cfg, ai.APIAnthropicVertex, deployment)
@@ -98,5 +89,71 @@ func TestTheCallersEndpointOutranksTheDeploymentsOwn(t *testing.T) {
 		}
 	default:
 		t.Fatal("the request went to the deployment's host, not the Config's")
+	}
+}
+
+func TestVertexTransportRewritesMessagesAndCountTokens(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]any
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		gotBody = nil
+		_ = json.Unmarshal(raw, &gotBody)
+		if strings.HasSuffix(r.URL.Path, ":streamRawPredict") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"input_tokens":42}`)
+	}))
+	defer s.Close()
+
+	client := &http.Client{
+		Transport: &vertexTransport{
+			base:    s.Client().Transport,
+			project: "my-proj",
+			region:  "us-east5",
+		},
+	}
+	cfg := ai.Config{
+		HTTPClient: client,
+		Model:      ai.Model{BaseURL: s.URL, ID: "claude-sonnet-4-5@20250929", API: ai.APIAnthropicVertex},
+	}
+	d, err := anthropic.NewDeployment(cfg, ai.APIAnthropicVertex)
+	if err != nil {
+		t.Fatalf("NewDeployment: %v", err)
+	}
+
+	for _, err := range d.Stream(context.Background(), &ai.Request{Messages: []ai.Message{ai.UserMessage("hi")}}) {
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+	}
+	wantPath := "/v1/projects/my-proj/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict"
+	if gotPath != wantPath {
+		t.Errorf("stream path = %q, want %q", gotPath, wantPath)
+	}
+	if gotBody["anthropic_version"] != vertexVersion {
+		t.Errorf("anthropic_version = %v, want %q", gotBody["anthropic_version"], vertexVersion)
+	}
+	if _, hasModel := gotBody["model"]; hasModel {
+		t.Errorf("model should be stripped from Vertex stream body: %v", gotBody)
+	}
+
+	tokens, err := d.(ai.TokenCounter).CountTokens(context.Background(), &ai.Request{Messages: []ai.Message{ai.UserMessage("hi")}})
+	if err != nil {
+		t.Fatalf("CountTokens: %v", err)
+	}
+	if tokens != 42 {
+		t.Errorf("tokens = %d, want 42", tokens)
+	}
+	wantCountPath := "/v1/projects/my-proj/locations/us-east5/publishers/anthropic/models/count-tokens:rawPredict"
+	if gotPath != wantCountPath {
+		t.Errorf("count_tokens path = %q, want %q", gotPath, wantCountPath)
+	}
+	if gotBody["model"] != "claude-sonnet-4-5@20250929" {
+		t.Errorf("count_tokens model = %v, want model kept in body", gotBody["model"])
 	}
 }

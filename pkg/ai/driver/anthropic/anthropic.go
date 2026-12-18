@@ -4,43 +4,61 @@
 //
 // # Where things live
 //
-//	anthropic.go  construction, Stream, Models and CountTokens
-//	request.go    an ai.Request translated into Messages params
+//	anthropic.go  construction, HTTP transport, Stream, Models and CountTokens
+//	request.go    an ai.Request translated into Messages wire params
 //	errors.go     this protocol's failures classified into ai.Error kinds
 //	vertex/       the same protocol served through Google Cloud Vertex AI,
-//	              kept a separate package so its heavy auth stack is opt-in
+//	              kept a separate package so its cloud auth stack is opt-in
 package anthropic
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"io"
 	"iter"
+	"net/http"
+	"net/url"
 	"strings"
-
-	sdk "github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
 	"github.com/genai-io/sdk-go/pkg/ai/driver/internal/errs"
+	eventstream "github.com/genai-io/sdk-go/pkg/ai/driver/internal/sse"
 )
 
-// defaultMaxTokens is what the protocol requires and the caller did not
-// supply. Anthropic rejects a request without max_tokens, so unlike the
-// OpenAI protocols there is no "leave it to the server" option.
-const defaultMaxTokens = 8192
+const (
+	// defaultMaxTokens is what the protocol requires when the caller omits it.
+	defaultMaxTokens = 8192
+	defaultBaseURL   = "https://api.anthropic.com"
+	anthropicVersion = "2023-06-01"
+)
 
 func init() { ai.RegisterAPI(ai.APIAnthropicMessages, New) }
 
+// DeploymentOption configures deployment-level defaults for NewDeployment.
+type DeploymentOption func(*deploymentConfig)
+
+type deploymentConfig struct {
+	defaultBaseURL string
+}
+
+// WithDefaultBaseURL supplies the host used when Config.Model.BaseURL is empty.
+func WithDefaultBaseURL(rawURL string) DeploymentOption {
+	return func(c *deploymentConfig) {
+		c.defaultBaseURL = rawURL
+	}
+}
+
 // driver talks to one Anthropic-protocol endpoint.
 type driver struct {
-	client sdk.Client
-	model  ai.Model
-	compat ai.AnthropicCompat
-	// api is the protocol as the caller reached it. Vertex serves this same
-	// wire format from Google's cloud, and says so.
-	api  ai.API
-	fail errs.Classifier
+	client  *http.Client
+	baseURL string
+	apiKey  string
+	model   ai.Model
+	compat  ai.AnthropicCompat
+	api     ai.API
+	fail    errs.Classifier
 }
 
 // New builds a driver from a Config. It is registered as the factory for
@@ -50,62 +68,78 @@ func New(cfg ai.Config) (ai.Driver, error) {
 }
 
 // NewDeployment builds a driver for a deployment that reaches this protocol
-// some other way. api is the protocol as the caller reaches it: Vertex speaks
-// this wire format from a different host under different credentials, and an
-// error or a model listing labelled with the direct API would send a caller to
-// the wrong console. opts — the Vertex auth option is the only one — are
-// applied ahead of the Config's own, so the model's base URL still wins over
-// the host such an option carries with it.
-//
-// The SDK client is assembled here rather than by sdk.NewClient, which
-// prepends DefaultClientOptions — and that reads ANTHROPIC_API_KEY,
-// ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL out of the process environment.
-// A Config is meant to be the whole truth about where a request goes and what
-// it presents, so none of them is ever read.
-func NewDeployment(cfg ai.Config, api ai.API, opts ...option.RequestOption) (ai.Driver, error) {
-	opts = append([]option.RequestOption{
-		// The SDK's own host, which sdk.NewClient would otherwise supply.
-		option.WithEnvironmentProduction(),
-		// Retries belong to the caller, which alone knows the budget for the
-		// whole turn. An SDK retrying underneath would multiply it silently.
-		option.WithMaxRetries(0),
-	}, opts...)
-	if url := cfg.Model.BaseURL; url != "" {
-		opts = append(opts, option.WithBaseURL(url))
-	}
-	if cfg.APIKey != "" {
-		// Ark and other re-hosts take the key as a bearer token; Anthropic
-		// itself wants x-api-key.
-		if ai.CompatOf[ai.AnthropicCompat](cfg.Model).BearerAuth {
-			opts = append(opts, option.WithAuthToken(cfg.APIKey))
-		} else {
-			opts = append(opts, option.WithAPIKey(cfg.APIKey))
+// some other way (such as Vertex AI). Config.Model.BaseURL always wins over
+// any default base URL provided via opts.
+func NewDeployment(cfg ai.Config, api ai.API, opts ...DeploymentOption) (ai.Driver, error) {
+	dc := deploymentConfig{defaultBaseURL: defaultBaseURL}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&dc)
 		}
 	}
-	if cfg.HTTPClient != nil {
-		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
-	}
-	for k, v := range cfg.Model.Headers {
-		opts = append(opts, option.WithHeader(k, v))
-	}
-
-	// Only the two services the driver uses are wired.
-	client := sdk.Client{Options: opts}
-	client.Messages = sdk.NewMessageService(opts...)
-	client.Models = sdk.NewModelService(opts...)
+	base := strings.TrimRight(cmp.Or(cfg.Model.BaseURL, dc.defaultBaseURL, defaultBaseURL), "/")
 
 	return &driver{
-		client: client,
-		model:  cfg.Model,
-		compat: ai.CompatOf[ai.AnthropicCompat](cfg.Model),
-		api:    api,
-		fail:   errs.For(string(api), details),
+		client:  cmp.Or(cfg.HTTPClient, http.DefaultClient),
+		baseURL: base,
+		apiKey:  cfg.APIKey,
+		model:   cfg.Model,
+		compat:  ai.CompatOf[ai.AnthropicCompat](cfg.Model),
+		api:     api,
+		fail:    errs.For(string(api), details),
 	}, nil
 }
 
 // Name identifies the driver: the protocol it speaks, from the deployment it
 // speaks it to.
 func (d *driver) Name() string { return string(d.api) }
+
+func (d *driver) post(ctx context.Context, path string, body any, accept string) (*http.Response, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.baseURL+"/"+path, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return d.do(req, accept)
+}
+
+func (d *driver) get(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+"/"+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	return d.do(req, "application/json")
+}
+
+func (d *driver) do(req *http.Request, accept string) (*http.Response, error) {
+	req.Header.Set("anthropic-version", anthropicVersion)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	if d.apiKey != "" {
+		if d.compat.BearerAuth {
+			req.Header.Set("Authorization", "Bearer "+d.apiKey)
+		} else {
+			req.Header.Set("x-api-key", d.apiKey)
+		}
+	}
+	for k, v := range d.model.Headers {
+		req.Header.Set(k, v)
+	}
+	res, err := d.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode >= 400 {
+		defer func() { _ = res.Body.Close() }()
+		return nil, readAPIError(res)
+	}
+	return res, nil
+}
 
 // Stream runs one Messages call.
 func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta, error] {
@@ -115,65 +149,70 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 			yield(ai.Delta{}, err)
 			return
 		}
+		params.Stream = true
 
-		stream := d.client.Messages.NewStreaming(ctx, *params)
-		defer func() { _ = stream.Close() }() // the request is over; a close error changes nothing
+		res, err := d.post(ctx, "v1/messages", params, "text/event-stream")
+		if err != nil {
+			yield(ai.Delta{}, d.fail.WrapStream(err))
+			return
+		}
+		defer func() { _ = res.Body.Close() }()
 
-		// Tool input is kept per content-block index: a compatible endpoint
-		// may interleave two calls' fragments, which Anthropic itself never does.
 		tools := map[int64]*toolBlock{}
 		complete := false
 
-		for stream.Next() {
-			event := stream.Current()
+		for ev, err := range eventstream.Events(res.Body) {
+			if err != nil {
+				yield(ai.Delta{}, d.fail.WrapStream(err))
+				return
+			}
+			var event streamEvent
+			if err := json.Unmarshal(ev.Data, &event); err != nil {
+				yield(ai.Delta{}, d.fail.WrapStream(err))
+				return
+			}
+			eventType := cmp.Or(event.Type, ev.Type)
 
-			switch event.Type {
+			switch eventType {
 			case "message_start":
-				start := event.AsMessageStart()
 				if !yield(ai.Delta{
-					Model: string(start.Message.Model),
-					ID:    start.Message.ID,
+					Model: event.Message.Model,
+					ID:    event.Message.ID,
 					Usage: &ai.Usage{
-						Input:      int(start.Message.Usage.InputTokens),
-						CacheWrite: int(start.Message.Usage.CacheCreationInputTokens),
-						// The 1-hour slice is billed at twice the input rate,
-						// so it has to travel separately from the total.
-						CacheWriteLong: int(start.Message.Usage.CacheCreation.Ephemeral1hInputTokens),
-						CacheRead:      int(start.Message.Usage.CacheReadInputTokens),
+						Input:          event.Message.Usage.InputTokens,
+						CacheWrite:     event.Message.Usage.CacheCreationInputTokens,
+						CacheWriteLong: event.Message.Usage.CacheCreation.Ephemeral1hInputTokens,
+						CacheRead:      event.Message.Usage.CacheReadInputTokens,
 					},
 				}, nil) {
 					return
 				}
 
 			case "content_block_start":
-				block := event.AsContentBlockStart()
-				switch block.ContentBlock.Type {
+				switch event.ContentBlock.Type {
 				case "tool_use":
-					tools[block.Index] = &toolBlock{id: block.ContentBlock.ID, name: block.ContentBlock.Name}
+					tools[event.Index] = &toolBlock{id: event.ContentBlock.ID, name: event.ContentBlock.Name}
 				case "redacted_thinking":
-					// Thinking the safety classifier withheld: unreadable, but
-					// the API rejects a tool-use turn whose history drops it.
 					if !yield(ai.Delta{Block: ai.ReasoningBlock(ai.ReasoningItem{
 						API:              d.api,
-						EncryptedContent: block.ContentBlock.Data,
+						EncryptedContent: event.ContentBlock.Data,
 					})}, nil) {
 						return
 					}
 				}
 
 			case "content_block_delta":
-				delta := event.AsContentBlockDelta()
 				var out ai.Delta
-				switch delta.Delta.Type {
+				switch event.Delta.Type {
 				case "text_delta":
-					out.Block = ai.TextBlock(delta.Delta.Text)
+					out.Block = ai.TextBlock(event.Delta.Text)
 				case "thinking_delta":
-					out.Block = ai.ThinkingBlock(delta.Delta.Thinking, "")
+					out.Block = ai.ThinkingBlock(event.Delta.Thinking, "")
 				case "signature_delta":
-					out.Block = ai.ThinkingBlock("", delta.Delta.Signature)
+					out.Block = ai.ThinkingBlock("", event.Delta.Signature)
 				case "input_json_delta":
-					if tool := tools[delta.Index]; tool != nil && delta.Delta.PartialJSON != "" {
-						tool.input.WriteString(delta.Delta.PartialJSON)
+					if tool := tools[event.Index]; tool != nil && event.Delta.PartialJSON != "" {
+						tool.input.WriteString(event.Delta.PartialJSON)
 						if !yield(ai.Delta{Progress: &ai.Progress{ToolCallID: tool.id, ToolName: tool.name, InputBytes: tool.input.Len()}}, nil) {
 							return
 						}
@@ -187,13 +226,9 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				}
 
 			case "content_block_stop":
-				index := event.AsContentBlockStop().Index
-				tool := tools[index]
-				delete(tools, index)
+				tool := tools[event.Index]
+				delete(tools, event.Index)
 				if tool == nil || tool.id == "" || tool.name == "" {
-					// A text or thinking block ended. Anthropic is one of the
-					// few protocols that says so, which is what lets two
-					// adjacent blocks of the same kind be told apart.
 					if !yield(ai.Delta{EndBlock: true}, nil) {
 						return
 					}
@@ -205,44 +240,87 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				}
 
 			case "message_delta":
-				md := event.AsMessageDelta()
-				complete = complete || md.Delta.StopReason != ""
-				// Every figure here is the running total for the call. Input
-				// tokens repeat what message_start already sent, but some
-				// compatible endpoints (SenseNova) send them only here.
+				complete = complete || event.Delta.StopReason != ""
 				if !yield(ai.Delta{
-					StopReason: mapStopReason(string(md.Delta.StopReason)),
+					StopReason: mapStopReason(event.Delta.StopReason),
 					Usage: &ai.Usage{
-						Input:      int(md.Usage.InputTokens),
-						Output:     int(md.Usage.OutputTokens),
-						CacheWrite: int(md.Usage.CacheCreationInputTokens),
-						CacheRead:  int(md.Usage.CacheReadInputTokens),
+						Input:      event.Usage.InputTokens,
+						Output:     event.Usage.OutputTokens,
+						CacheWrite: event.Usage.CacheCreationInputTokens,
+						CacheRead:  event.Usage.CacheReadInputTokens,
 					},
 				}, nil) {
 					return
 				}
+
 			case "message_stop":
 				complete = true
+
+			case "error":
+				msg := strings.TrimSpace(event.Error.Message)
+				if msg == "" {
+					msg = strings.TrimSpace(string(ev.Data))
+				}
+				yield(ai.Delta{}, d.fail.WrapStream(&statusError{errs.Details{
+					Code:    event.Error.Type,
+					Message: msg,
+				}}))
+				return
 			}
 		}
 
-		if err := stream.Err(); err != nil {
-			yield(ai.Delta{}, d.fail.WrapStream(err))
-			return
-		}
 		if !complete {
 			yield(ai.Delta{}, d.fail.WrapStream(io.ErrUnexpectedEOF))
 		}
 	}
 }
 
-// toolBlock is one tool_use block whose input is still streaming.
+type streamEvent struct {
+	Type    string `json:"type"`
+	Index   int64  `json:"index"`
+	Message struct {
+		ID    string `json:"id"`
+		Model string `json:"model"`
+		Usage struct {
+			InputTokens              int `json:"input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreation            struct {
+				Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
+		} `json:"usage"`
+	} `json:"message"`
+	ContentBlock struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+		Data string `json:"data"`
+	} `json:"content_block"`
+	Delta struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		Signature   string `json:"signature"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage struct {
+		InputTokens              int `json:"input_tokens"`
+		OutputTokens             int `json:"output_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	} `json:"usage"`
+	Error struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
 type toolBlock struct {
 	id, name string
 	input    strings.Builder
 }
 
-// mapStopReason translates Anthropic's stop reasons.
 func mapStopReason(reason string) ai.StopReason {
 	switch reason {
 	case "end_turn":
@@ -260,61 +338,72 @@ func mapStopReason(reason string) ai.StopReason {
 	}
 }
 
-// CountTokens asks the endpoint how large a prompt is, without generating
-// from it. Anthropic publishes this, so a caller never has to estimate.
+// CountTokens asks the endpoint how large a prompt is, without generating from it.
 func (d *driver) CountTokens(ctx context.Context, req *ai.Request) (int, error) {
 	params, err := d.buildParams(req)
 	if err != nil {
 		return 0, err
 	}
-	count := sdk.MessageCountTokensParams{
+	count := countTokensRequest{
 		Model:    params.Model,
 		Messages: params.Messages,
-		System: sdk.MessageCountTokensParamsSystemUnion{
-			OfTextBlockArray: params.System,
-		},
-		Tools:    countTokenTools(params.Tools),
+		System:   params.System,
+		Tools:    params.Tools,
 		Thinking: params.Thinking,
 	}
-	res, err := d.client.Messages.CountTokens(ctx, count)
+	res, err := d.post(ctx, "v1/messages/count_tokens", count, "application/json")
 	if err != nil {
 		return 0, d.fail.Wrap(err)
 	}
-	return int(res.InputTokens), nil
-}
+	defer func() { _ = res.Body.Close() }()
 
-// countTokenTools re-types the tool params for the counting endpoint, which
-// takes the same shapes under its own union.
-func countTokenTools(tools []sdk.ToolUnionParam) []sdk.MessageCountTokensToolUnionParam {
-	out := make([]sdk.MessageCountTokensToolUnionParam, 0, len(tools))
-	for _, t := range tools {
-		if t.OfTool == nil {
-			continue
-		}
-		out = append(out, sdk.MessageCountTokensToolUnionParam{OfTool: t.OfTool})
+	var out struct {
+		InputTokens int `json:"input_tokens"`
 	}
-	return out
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return 0, d.fail.Wrap(err)
+	}
+	return out.InputTokens, nil
 }
 
-// Models lists the models the endpoint serves. Anthropic's listing carries IDs
-// and display names only — no limits — so callers wanting context windows
-// should merge catalog data over the result (see endpoint.Endpoint, which
-// does exactly that around a refresh).
+// Models lists the models the endpoint serves.
 func (d *driver) Models(ctx context.Context) ([]ai.Model, error) {
-	pager := d.client.Models.ListAutoPaging(ctx, sdk.ModelListParams{})
 	var out []ai.Model
-	for pager.Next() {
-		m := pager.Current()
-		name := cmp.Or(m.DisplayName, m.ID)
-		out = append(out, ai.Model{
-			ID:     m.ID,
-			Name:   name,
-			API:    d.api,
-			Vendor: d.model.Vendor,
-		})
-	}
-	if err := pager.Err(); err != nil {
-		return nil, d.fail.Wrap(err)
+	afterID := ""
+	for {
+		path := "v1/models"
+		if afterID != "" {
+			path += "?after_id=" + url.QueryEscape(afterID)
+		}
+		res, err := d.get(ctx, path)
+		if err != nil {
+			return nil, d.fail.Wrap(err)
+		}
+		var page struct {
+			Data []struct {
+				ID          string `json:"id"`
+				DisplayName string `json:"display_name"`
+			} `json:"data"`
+			HasMore bool   `json:"has_more"`
+			LastID  string `json:"last_id"`
+		}
+		err = json.NewDecoder(res.Body).Decode(&page)
+		_ = res.Body.Close()
+		if err != nil {
+			return nil, d.fail.Wrap(err)
+		}
+		for _, m := range page.Data {
+			out = append(out, ai.Model{
+				ID:     m.ID,
+				Name:   cmp.Or(m.DisplayName, m.ID),
+				API:    d.api,
+				Vendor: d.model.Vendor,
+			})
+		}
+		if !page.HasMore || page.LastID == "" || page.LastID == afterID {
+			break
+		}
+		afterID = page.LastID
 	}
 	return out, nil
 }

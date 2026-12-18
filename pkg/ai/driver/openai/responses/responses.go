@@ -6,33 +6,32 @@
 //
 //	responses.go  construction and Stream
 //	codex.go      subscription model discovery
-//	request.go    an ai.Request translated into Responses params
+//	request.go    an ai.Request translated into Responses wire params
 //	errors.go     this protocol's failures, including the ones that arrive
 //	              inside a 200
 package responses
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"io"
 	"iter"
 	"slices"
 	"strings"
 
-	sdk "github.com/openai/openai-go/v3"
-	wire "github.com/openai/openai-go/v3/responses"
-
 	"github.com/genai-io/sdk-go/pkg/ai"
+	eventstream "github.com/genai-io/sdk-go/pkg/ai/driver/internal/sse"
 	"github.com/genai-io/sdk-go/pkg/ai/driver/openai/internal/oai"
 )
 
-// name is the driver's identifier.
 const name = string(ai.APIOpenAIResponses)
 
 func init() { ai.RegisterAPI(ai.APIOpenAIResponses, New) }
 
-// driver talks to one Responses endpoint.
 type driver struct {
-	client   sdk.Client
+	client   *oai.Client
 	model    ai.Model
 	compat   ai.OpenAIResponsesCompat
 	versions *codexVersionCache
@@ -55,17 +54,19 @@ func (d *driver) Name() string { return name }
 // Stream runs one Responses call.
 func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta, error] {
 	return func(yield func(ai.Delta, error) bool) {
-		stream := d.client.Responses.NewStreaming(ctx, d.buildParams(req))
-		defer func() { _ = stream.Close() }() // the request is over; a close error changes nothing
+		body := d.buildParams(req)
+		body["stream"] = true
 
-		// A call is keyed by its call_id, the one name every event agrees on:
-		// argument deltas carry only an output-item ID, which some endpoints
-		// re-encode per event, so at maps both to the call and the finished
-		// item's arguments are taken whole. Calls not finished are emitted at
-		// the end, in the order they began.
+		res, err := d.client.PostStream(ctx, "responses", body)
+		if err != nil {
+			yield(ai.Delta{}, fail.WrapStream(err))
+			return
+		}
+		defer func() { _ = res.Body.Close() }()
+
 		var calls []streamedCall
 		at := make(map[string]int)
-		track := func(fn wire.ResponseFunctionToolCall) *streamedCall {
+		track := func(fn outputItem) *streamedCall {
 			key := callKey(fn)
 			i, ok := at[key]
 			if !ok {
@@ -78,19 +79,16 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 			}
 			return &calls[i]
 		}
-		// A refusal is finished off by an ordinary response.completed, whose
-		// stop reason would otherwise overwrite the refusal.
+
 		refused := false
 		complete := false
 		thought := false
 		var terminalErr error
+		var streamErr error
 
-		// Track parts that already emitted non-empty text or refusal so .done /
-		// output_item.done / response.completed fallbacks recover non-delta
-		// gateways without duplicating streamed text.
 		textStreamed := newPartTracker()
 		refusalStreamed := newPartTracker()
-		emitMessage := func(outputIndex int64, msg wire.ResponseOutputMessage) bool {
+		emitMessage := func(outputIndex int64, msg outputItem) bool {
 			for ci, part := range msg.Content {
 				switch part.Type {
 				case "output_text":
@@ -112,9 +110,9 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 			}
 			return true
 		}
-		emitCompletedMessages := func(resp wire.Response) bool {
+		emitCompletedMessages := func(resp wireResponse) bool {
 			for oi, item := range resp.Output {
-				if item.Type == "message" && !emitMessage(int64(oi), item.AsMessage()) {
+				if item.Type == "message" && !emitMessage(int64(oi), item) {
 					return false
 				}
 			}
@@ -122,50 +120,58 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 		}
 
 	events:
-		for stream.Next() {
-			event := stream.Current()
+		for ev, err := range eventstream.Events(res.Body) {
+			if err != nil {
+				streamErr = err
+				break events
+			}
+			data := bytes.TrimSpace(ev.Data)
+			if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+				continue
+			}
 
-			switch event.Type {
+			var event streamEvent
+			if err := json.Unmarshal(data, &event); err != nil {
+				streamErr = err
+				break events
+			}
+			eventType := cmp.Or(event.Type, ev.Type)
+
+			switch eventType {
 			case "response.output_text.delta":
-				delta := event.AsResponseOutputTextDelta()
-				if delta.Delta != "" {
-					textStreamed.mark(delta.ItemID, delta.OutputIndex, delta.ContentIndex)
+				if event.Delta != "" {
+					textStreamed.mark(event.ItemID, event.OutputIndex, event.ContentIndex)
 				}
-				if !yield(ai.Delta{Block: ai.TextBlock(delta.Delta)}, nil) {
+				if !yield(ai.Delta{Block: ai.TextBlock(event.Delta)}, nil) {
 					return
 				}
 
 			case "response.output_text.done":
-				done := event.AsResponseOutputTextDone()
-				if done.Text != "" && !textStreamed.seen(done.ItemID, done.OutputIndex, done.ContentIndex) {
-					textStreamed.mark(done.ItemID, done.OutputIndex, done.ContentIndex)
-					if !yield(ai.Delta{Block: ai.TextBlock(done.Text)}, nil) {
+				if event.Text != "" && !textStreamed.seen(event.ItemID, event.OutputIndex, event.ContentIndex) {
+					textStreamed.mark(event.ItemID, event.OutputIndex, event.ContentIndex)
+					if !yield(ai.Delta{Block: ai.TextBlock(event.Text)}, nil) {
 						return
 					}
 				}
 
 			case "response.refusal.delta":
-				// A refusal is an answer, not a failure: the text is what the
-				// model produced, and the stop reason is what says it declined.
-				delta := event.AsResponseRefusalDelta()
 				refused = true
-				if delta.Delta != "" {
-					refusalStreamed.mark(delta.ItemID, delta.OutputIndex, delta.ContentIndex)
+				if event.Delta != "" {
+					refusalStreamed.mark(event.ItemID, event.OutputIndex, event.ContentIndex)
 				}
 				if !yield(ai.Delta{
-					Block:      ai.TextBlock(delta.Delta),
+					Block:      ai.TextBlock(event.Delta),
 					StopReason: ai.StopRefusal,
 				}, nil) {
 					return
 				}
 
 			case "response.refusal.done":
-				done := event.AsResponseRefusalDone()
-				if done.Refusal != "" && !refusalStreamed.seen(done.ItemID, done.OutputIndex, done.ContentIndex) {
+				if event.Refusal != "" && !refusalStreamed.seen(event.ItemID, event.OutputIndex, event.ContentIndex) {
 					refused = true
-					refusalStreamed.mark(done.ItemID, done.OutputIndex, done.ContentIndex)
+					refusalStreamed.mark(event.ItemID, event.OutputIndex, event.ContentIndex)
 					if !yield(ai.Delta{
-						Block:      ai.TextBlock(done.Refusal),
+						Block:      ai.TextBlock(event.Refusal),
 						StopReason: ai.StopRefusal,
 					}, nil) {
 						return
@@ -173,10 +179,6 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				}
 
 			case "response.reasoning_summary_part.added":
-				// The summary streams as discrete parts, each a self-contained
-				// "**headline**\n\nbody" with no separator between them, and a
-				// later reasoning item's parts count from 0 again. Without a
-				// break, two bold headlines collide into "…truncation****Updating…".
 				if thought {
 					if !yield(ai.Delta{Block: ai.ThinkingBlock("\n\n", "")}, nil) {
 						return
@@ -185,27 +187,25 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 
 			case "response.reasoning_summary_text.delta":
 				thought = true
-				if !yield(ai.Delta{Block: ai.ThinkingBlock(event.AsResponseReasoningSummaryTextDelta().Delta, "")}, nil) {
+				if !yield(ai.Delta{Block: ai.ThinkingBlock(event.Delta, "")}, nil) {
 					return
 				}
 
 			case "response.reasoning_text.delta":
 				thought = true
-				if !yield(ai.Delta{Block: ai.ThinkingBlock(event.AsResponseReasoningTextDelta().Delta, "")}, nil) {
+				if !yield(ai.Delta{Block: ai.ThinkingBlock(event.Delta, "")}, nil) {
 					return
 				}
 
 			case "response.output_item.added":
-				item := event.AsResponseOutputItemAdded()
-				if item.Item.Type != "function_call" {
+				if event.Item.Type != "function_call" {
 					continue
 				}
-				track(item.Item.AsFunctionCall())
+				track(event.Item)
 
 			case "response.function_call_arguments.delta":
-				delta := event.AsResponseFunctionCallArgumentsDelta()
-				if i, ok := at[delta.ItemID]; ok && delta.Delta != "" {
-					calls[i].Input += delta.Delta
+				if i, ok := at[event.ItemID]; ok && event.Delta != "" {
+					calls[i].Input += event.Delta
 					call := calls[i]
 					if !yield(ai.Delta{Progress: &ai.Progress{ToolCallID: call.ID, ToolName: call.Name, InputBytes: len(call.Input)}}, nil) {
 						return
@@ -213,11 +213,10 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				}
 
 			case "response.output_item.done":
-				done := event.AsResponseOutputItemDone()
-				item := done.Item
+				item := event.Item
 				switch item.Type {
 				case "message":
-					if !emitMessage(done.OutputIndex, item.AsMessage()) {
+					if !emitMessage(event.OutputIndex, item) {
 						return
 					}
 				case "reasoning":
@@ -227,10 +226,9 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 						}
 					}
 				case "function_call":
-					fn := item.AsFunctionCall()
-					call := track(fn)
-					if fn.Arguments != "" {
-						call.Input = fn.Arguments
+					call := track(item)
+					if item.Arguments != "" {
+						call.Input = item.Arguments
 					}
 					call.emitted = true
 					if !yield(ai.Delta{Block: ai.ToolCallBlock(call.ToolCall)}, nil) {
@@ -239,25 +237,23 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				}
 
 			case "response.completed":
-				resp := event.AsResponseCompleted().Response
+				resp := event.Response
 				complete = true
 				if !emitCompletedMessages(resp) {
 					return
 				}
-				// A Responses-compatible endpoint that emits only this event
-				// says which outcome it means in the status.
 				switch resp.Status {
-				case wire.ResponseStatusIncomplete:
+				case "incomplete":
 					if !yield(finalDelta(resp, incompleteStop(resp)), nil) {
 						return
 					}
-				case wire.ResponseStatusFailed:
+				case "failed":
 					if !yield(finalDelta(resp, ai.StopError), nil) {
 						return
 					}
-					terminalErr = d.responseError(string(resp.Error.Code), resp.Error.Message)
+					terminalErr = d.responseError(resp.Error.Code, resp.Error.Message)
 					break events
-				case wire.ResponseStatusCompleted, "":
+				case "completed", "":
 					if !yield(finalDelta(resp, endOfTurn(refused, len(calls) > 0)), nil) {
 						return
 					}
@@ -269,9 +265,7 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 
 			case "response.incomplete":
 				complete = true
-				// Incomplete and failed are event types of their own, not a
-				// status inside response.completed.
-				resp := event.AsResponseIncomplete().Response
+				resp := event.Response
 				if !emitCompletedMessages(resp) {
 					return
 				}
@@ -280,16 +274,15 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				}
 
 			case "response.failed":
-				resp := event.AsResponseFailed().Response
+				resp := event.Response
 				if !yield(finalDelta(resp, ai.StopError), nil) {
 					return
 				}
-				terminalErr = d.responseError(string(resp.Error.Code), resp.Error.Message)
+				terminalErr = d.responseError(resp.Error.Code, resp.Error.Message)
 				break events
 
 			case "error":
-				e := event.AsError()
-				terminalErr = d.responseError(e.Code, e.Message)
+				terminalErr = d.responseError(event.Code, event.Message)
 				break events
 			}
 		}
@@ -305,19 +298,70 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 		switch {
 		case terminalErr != nil:
 			yield(ai.Delta{}, terminalErr)
-		case stream.Err() != nil:
-			yield(ai.Delta{}, fail.WrapStream(stream.Err()))
+		case streamErr != nil:
+			yield(ai.Delta{}, fail.WrapStream(streamErr))
 		case !complete:
 			yield(ai.Delta{}, fail.WrapStream(io.ErrUnexpectedEOF))
 		}
 	}
 }
 
-// partTracker remembers which message parts have already emitted non-empty
-// text or refusal. Tracking by item_id (when present) as well as
-// (output_index, content_index) prevents duplicate output when a gateway omits
-// an earlier reasoning item from response.completed.response.output (shifting
-// slice indices) without suppressing distinct messages that share index 0.
+type streamEvent struct {
+	Type         string       `json:"type"`
+	ItemID       string       `json:"item_id"`
+	OutputIndex  int64        `json:"output_index"`
+	ContentIndex int64        `json:"content_index"`
+	Delta        string       `json:"delta"`
+	Text         string       `json:"text"`
+	Refusal      string       `json:"refusal"`
+	Code         string       `json:"code"`
+	Message      string       `json:"message"`
+	Item         outputItem   `json:"item"`
+	Response     wireResponse `json:"response"`
+}
+
+type outputItem struct {
+	Type             string `json:"type"`
+	ID               string `json:"id"`
+	CallID           string `json:"call_id"`
+	Name             string `json:"name"`
+	Arguments        string `json:"arguments"`
+	EncryptedContent string `json:"encrypted_content"`
+	Summary          []struct {
+		Text string `json:"text"`
+	} `json:"summary"`
+	Content []struct {
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Refusal string `json:"refusal"`
+	} `json:"content"`
+}
+
+type wireResponse struct {
+	ID                string       `json:"id"`
+	Model             string       `json:"model"`
+	Status            string       `json:"status"`
+	Output            []outputItem `json:"output"`
+	IncompleteDetails struct {
+		Reason string `json:"reason"`
+	} `json:"incomplete_details"`
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+	Usage struct {
+		InputTokens        int `json:"input_tokens"`
+		OutputTokens       int `json:"output_tokens"`
+		InputTokensDetails struct {
+			CachedTokens     int `json:"cached_tokens"`
+			CacheWriteTokens int `json:"cache_write_tokens"`
+		} `json:"input_tokens_details"`
+		OutputTokensDetails struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"output_tokens_details"`
+	} `json:"usage"`
+}
+
 type partTracker struct {
 	byItem      map[itemPartKey]bool
 	byIndex     map[indexPartKey]bool
@@ -359,7 +403,6 @@ func (p partTracker) mark(itemID string, outputIndex, contentIndex int64) {
 	}
 }
 
-// endOfTurn says why a response that ran to completion stopped.
 func endOfTurn(refused, calledTools bool) ai.StopReason {
 	switch {
 	case refused:
@@ -371,49 +414,42 @@ func endOfTurn(refused, calledTools bool) ai.StopReason {
 	}
 }
 
-// incompleteStop says why a response stopped short. A reason this driver does
-// not know is taken as the cap, the common case.
-func incompleteStop(resp wire.Response) ai.StopReason {
+func incompleteStop(resp wireResponse) ai.StopReason {
 	if resp.IncompleteDetails.Reason == "content_filter" {
 		return ai.StopRefusal
 	}
 	return ai.StopMaxTokens
 }
 
-// finalDelta reads the token accounting off a terminal response. All three
-// terminal events carry the same Response, so the three of them share this.
-func finalDelta(resp wire.Response, stop ai.StopReason) ai.Delta {
-	// input_tokens is the whole prompt; the cached and newly cached slices
-	// sit under input_tokens_details.
+func finalDelta(resp wireResponse, stop ai.StopReason) ai.Delta {
 	details := resp.Usage.InputTokensDetails
-	fresh, cached := ai.SplitPromptTokens(int(resp.Usage.InputTokens), int(details.CachedTokens))
-	fresh, written := ai.SplitPromptTokens(fresh, int(details.CacheWriteTokens))
+	fresh, cached := ai.SplitPromptTokens(resp.Usage.InputTokens, details.CachedTokens)
+	fresh, written := ai.SplitPromptTokens(fresh, details.CacheWriteTokens)
 	return ai.Delta{
-		Model:      string(resp.Model),
+		Model:      resp.Model,
 		ID:         resp.ID,
 		StopReason: stop,
 		Usage: &ai.Usage{
-			Input:  fresh,
-			Output: int(resp.Usage.OutputTokens),
-			// Reasoning is already inside output_tokens; it travels separately
-			// only so a caller can see what the thinking cost.
-			Reasoning:  int(resp.Usage.OutputTokensDetails.ReasoningTokens),
+			Input:      fresh,
+			Output:     resp.Usage.OutputTokens,
+			Reasoning:  resp.Usage.OutputTokensDetails.ReasoningTokens,
 			CacheRead:  cached,
 			CacheWrite: written,
 		},
 	}
 }
 
-// Models lists the models the endpoint serves, filtered to the ones that can
-// answer a Responses request — the listing also carries image, audio,
-// embedding and moderation models, which would only be noise in a model
-// picker.
+// Models lists the models the endpoint serves, filtered to text-capable models.
 func (d *driver) Models(ctx context.Context) ([]ai.Model, error) {
 	if d.compat.CodexModelListing {
 		return d.codexModels(ctx)
 	}
-	page, err := d.client.Models.List(ctx)
-	if err != nil {
+	var page struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := d.client.GetJSON(ctx, "models", nil, &page); err != nil {
 		return nil, fail.Wrap(err)
 	}
 	out := make([]ai.Model, 0, len(page.Data))
@@ -427,8 +463,6 @@ func (d *driver) Models(ctx context.Context) ([]ai.Model, error) {
 	return out, nil
 }
 
-// nonTextPrefixes and nonTextFragments name the model families that cannot
-// serve a text completion.
 var (
 	nonTextPrefixes = []string{
 		"dall-e", "tts-", "whisper-", "text-embedding", "omni-moderation",
@@ -443,38 +477,34 @@ func isTextModel(id string) bool {
 		!strings.HasSuffix(id, "-instruct")
 }
 
-// streamedCall is one function call as its events arrive.
 type streamedCall struct {
 	ai.ToolCall
 	emitted bool
 }
 
-// callKey names a function call across its events: its call_id, or the item
-// ID for an endpoint that leaves call_id out.
-func callKey(fn wire.ResponseFunctionToolCall) string {
+func callKey(fn outputItem) string {
 	if fn.CallID != "" {
 		return fn.CallID
 	}
 	return fn.ID
 }
 
-// extractReasoningItem keeps only replayable state. Without encrypted content
-// an item cannot restore anything.
-func extractReasoningItem(item wire.ResponseOutputItemUnion) (ai.ReasoningItem, bool) {
-	r := item.AsReasoning()
-	if r.EncryptedContent == "" {
+func extractReasoningItem(item outputItem) (ai.ReasoningItem, bool) {
+	if item.EncryptedContent == "" {
 		return ai.ReasoningItem{}, false
 	}
 	var summary strings.Builder
-	for i, part := range r.Summary {
+	for i, part := range item.Summary {
 		if i > 0 {
 			summary.WriteString("\n\n")
 		}
 		summary.WriteString(part.Text)
 	}
 	return ai.ReasoningItem{
-		API: ai.APIOpenAIResponses,
-		ID:  r.ID, EncryptedContent: r.EncryptedContent, Summary: summary.String(),
+		API:              ai.APIOpenAIResponses,
+		ID:               item.ID,
+		EncryptedContent: item.EncryptedContent,
+		Summary:          summary.String(),
 	}, true
 }
 

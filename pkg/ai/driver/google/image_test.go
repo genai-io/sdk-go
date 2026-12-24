@@ -121,3 +121,79 @@ func TestGoogleGenerateImageBlockedPrompt(t *testing.T) {
 		t.Fatalf("err = %v, want KindInvalidRequest", err)
 	}
 }
+
+func TestGoogleToolResultImagesWireShape(t *testing.T) {
+	pngB64 := base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	history := []ai.Message{
+		ai.UserMessage("draw a fox"),
+		{Role: ai.RoleAssistant, Content: ai.Content{
+			ai.ToolCallBlock(ai.ToolCall{ID: "call_1", Name: "GenerateImage", Input: `{"prompt":"fox"}`}),
+		}},
+		ai.ToolResultsMessage(ai.ToolResult{
+			ToolCallID: "call_1",
+			ToolName:   "GenerateImage",
+			Content: ai.Content{
+				ai.TextBlock("saved to tmp/fox.png"),
+				ai.ImageBlock(ai.Image{MediaType: "image/png", Data: pngB64}),
+			},
+		}),
+	}
+
+	run := func(t *testing.T, modelID string) map[string]any {
+		t.Helper()
+		var got map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Fatal(err)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"nice fox\"}]},\"finishReason\":\"STOP\"}]}\n\n"))
+		}))
+		defer srv.Close()
+
+		c, err := ai.New(ai.Config{
+			Model: ai.Model{
+				ID:      modelID,
+				API:     ai.APIGoogleGenAI,
+				BaseURL: srv.URL,
+				Input:   []ai.Modality{ai.ModalityText, ai.ModalityImage},
+			},
+			APIKey:     "k",
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Complete(context.Background(), history); err != nil {
+			t.Fatalf("Complete(%s) error = %v", modelID, err)
+		}
+		return got
+	}
+
+	// Gemini 4 embeds tool-result images directly in functionResponse.parts.
+	body4 := run(t, "gemini-4-neon")
+	contents4 := body4["contents"].([]any)
+	if len(contents4) != 3 {
+		t.Fatalf("gemini-4 contents len = %d, want 3", len(contents4))
+	}
+	fr4 := contents4[2].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)
+	frParts, ok := fr4["parts"].([]any)
+	if !ok || len(frParts) != 1 {
+		t.Fatalf("gemini-4 functionResponse.parts = %#v, want 1 inlineData part", fr4["parts"])
+	}
+
+	// Gemini 2.5 sends tool-result images in a trailing user message.
+	body25 := run(t, "gemini-2.5-pro")
+	contents25 := body25["contents"].([]any)
+	if len(contents25) != 4 {
+		t.Fatalf("gemini-2.5 contents len = %d, want 4 (trailing user image turn)", len(contents25))
+	}
+	fr25 := contents25[2].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)
+	if _, hasParts := fr25["parts"]; hasParts {
+		t.Fatalf("gemini-2.5 should not send functionResponse.parts: %#v", fr25)
+	}
+	tailParts := contents25[3].(map[string]any)["parts"].([]any)
+	if len(tailParts) != 2 {
+		t.Fatalf("gemini-2.5 trailing user parts = %d, want 2 (label + inlineData)", len(tailParts))
+	}
+}

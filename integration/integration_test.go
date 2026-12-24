@@ -899,9 +899,9 @@ func TestAToolIsRefusedBeforeItCanBeOffered(t *testing.T) {
 	}
 }
 
-// A tool that looked at something answers with a picture. Three protocols carry
-// one; Gemini is refused before the network, because a model asked about an
-// image it was never shown answers anyway.
+// A tool that looked at something answers with a picture. Every protocol
+// carries it when the model can see images (natively in the tool result or in
+// a trailing user turn).
 func TestAToolResultCarriesAnImageWhereTheProtocolTakesOne(t *testing.T) {
 	history := []ai.Message{
 		ai.UserMessage("what does it look like?"),
@@ -950,6 +950,22 @@ func TestAToolResultCarriesAnImageWhereTheProtocolTakesOne(t *testing.T) {
 				)
 			},
 		},
+		"google gemini 4": {
+			model: ai.Model{ID: "gemini-4-neon", API: ai.APIGoogleGenAI, Input: seeing},
+			serve: func(t *testing.T) *stub {
+				return sse(t, false,
+					[2]string{"", `{"candidates":[{"content":{"role":"model","parts":[{"text":"looks good"}]},"finishReason":"STOP"}]}`},
+				)
+			},
+		},
+		"google gemini 2.5": {
+			model: ai.Model{ID: "gemini-2.5-pro", API: ai.APIGoogleGenAI, Input: seeing},
+			serve: func(t *testing.T) *stub {
+				return sse(t, false,
+					[2]string{"", `{"candidates":[{"content":{"role":"model","parts":[{"text":"looks good"}]},"finishReason":"STOP"}]}`},
+				)
+			},
+		},
 	}
 	for name, tc := range carried {
 		t.Run(name, func(t *testing.T) {
@@ -963,28 +979,6 @@ func TestAToolResultCarriesAnImageWhereTheProtocolTakesOne(t *testing.T) {
 			}
 			if !strings.Contains(string(sent), "the page, rendered") {
 				t.Errorf("the text beside it did not reach the wire: %s", sent)
-			}
-		})
-	}
-
-	refused := map[string]ai.Model{
-		"google gemini": {ID: "gemini-test", API: ai.APIGoogleGenAI},
-	}
-	for name, model := range refused {
-		t.Run(name, func(t *testing.T) {
-			reached := false
-			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
-			defer server.Close()
-
-			_, err := open(t, server.URL, model).Complete(context.Background(), history)
-			if err == nil {
-				t.Fatal("a protocol that cannot carry the image accepted it")
-			}
-			if !strings.Contains(err.Error(), "tool result") {
-				t.Errorf("err = %v, want it to name what cannot be sent", err)
-			}
-			if reached {
-				t.Error("the request went out with the image dropped from it")
 			}
 		})
 	}

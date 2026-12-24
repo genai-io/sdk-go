@@ -79,6 +79,14 @@ type generationConfig struct {
 	ThinkingConfig     *thinkingConfig `json:"thinkingConfig,omitempty"`
 	ResponseMIMEType   string          `json:"responseMimeType,omitempty"`
 	ResponseJSONSchema any             `json:"responseJsonSchema,omitempty"`
+	ResponseModalities []string        `json:"responseModalities,omitempty"`
+	CandidateCount     int32           `json:"candidateCount,omitempty"`
+	ImageConfig        *imageConfig    `json:"imageConfig,omitempty"`
+}
+
+type imageConfig struct {
+	AspectRatio string `json:"aspectRatio,omitempty"`
+	ImageSize   string `json:"imageSize,omitempty"`
 }
 
 type thinkingConfig struct {

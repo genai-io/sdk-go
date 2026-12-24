@@ -36,6 +36,11 @@ func init() { ai.RegisterAPI(ai.APIGoogleVertex, New) }
 type driver struct {
 	ai.Driver
 	ai.TokenCounter
+	img ai.ImageGenerator
+}
+
+func (d driver) GenerateImage(ctx context.Context, req *ai.ImageRequest) (*ai.ImageResponse, error) {
+	return d.img.GenerateImage(ctx, req)
 }
 
 // New builds a driver from a Config. The GCP project and region come from
@@ -78,7 +83,7 @@ func New(cfg ai.Config) (ai.Driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return driver{d, d.(ai.TokenCounter)}, nil
+	return driver{d, d.(ai.TokenCounter), d.(ai.ImageGenerator)}, nil
 }
 
 // baseURL is the host a region is served from. The global endpoint has no

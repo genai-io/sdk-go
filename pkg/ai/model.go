@@ -33,6 +33,14 @@ const (
 	// APIGoogleGenAI sends; the client authenticates and addresses the model
 	// differently, and the driver reuses the same conversion code.
 	APIGoogleVertex API = "google-vertex"
+	// APIOpenAIImages is the OpenAI /v1/images/generations and /v1/images/edits
+	// protocol, also spoken by many OpenAI-compatible image gateways.
+	APIOpenAIImages API = "openai-images"
+	// APIOpenRouterImages is OpenRouter's dedicated POST /api/v1/images protocol.
+	APIOpenRouterImages API = "openrouter-images"
+	// APIOpenRouterChatImages is OpenRouter's /chat/completions image generation
+	// protocol using modalities and image_config.
+	APIOpenRouterChatImages API = "openrouter-chat-images"
 )
 
 // anthropicFamily reports whether this protocol carries an Anthropic Messages

@@ -30,9 +30,14 @@ type functionCall struct {
 }
 
 type functionResponse struct {
-	ID       string         `json:"id,omitempty"`
-	Name     string         `json:"name,omitempty"`
-	Response map[string]any `json:"response,omitempty"`
+	ID       string                  `json:"id,omitempty"`
+	Name     string                  `json:"name,omitempty"`
+	Response map[string]any          `json:"response,omitempty"`
+	Parts    []*functionResponsePart `json:"parts,omitempty"`
+}
+
+type functionResponsePart struct {
+	InlineData *blob `json:"inlineData,omitempty"`
 }
 
 // generateRequest is the body of :generateContent and :streamGenerateContent.

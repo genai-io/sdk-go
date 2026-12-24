@@ -282,7 +282,7 @@ func TestStrippingNothingKeepsTheSameSlice(t *testing.T) {
 	}
 }
 
-// What the caller wrote is still refused, which is the other half of the line:
+// What the caller wrote is still refused when the model cannot see images:
 // a picture a tool returned is content the model would answer about wrongly if
 // it never arrived, not state it can do without.
 func TestCallerContentIsStillRefused(t *testing.T) {
@@ -291,9 +291,9 @@ func TestCallerContentIsStillRefused(t *testing.T) {
 		Content:    Content{TextBlock("here"), ImageBlock(Image{MediaType: "image/png", Data: "x"})},
 	})}}}
 
-	err := check(Model{ID: "m", API: APIGoogleGenAI}, msgs)
-	if err == nil || !strings.Contains(err.Error(), "only text in a tool result") {
-		t.Errorf("err = %v, want the image refused", err)
+	err := check(Model{ID: "m", API: APIGoogleGenAI, Input: []Modality{ModalityText}}, msgs)
+	if !IsKind(err, KindUnsupported) || !strings.Contains(err.Error(), "image input") {
+		t.Errorf("err = %v, want unsupported image input", err)
 	}
 }
 

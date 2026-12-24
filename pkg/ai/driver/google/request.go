@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
 )
@@ -110,24 +111,54 @@ func (d *driver) convertContents(req *ai.Request) ([]*content, error) {
 			role = "model"
 		}
 
-		parts, err := d.contentParts(msg.Content)
+		parts, trailingImages, err := d.contentParts(msg.Content)
 		if err != nil {
 			return nil, err
 		}
 
-		if len(parts) == 0 {
-			continue
+		if len(parts) > 0 {
+			out = append(out, &content{Role: role, Parts: parts})
 		}
-		out = append(out, &content{Role: role, Parts: parts})
+		if len(trailingImages) > 0 {
+			out = append(out, &content{Role: "user", Parts: trailingImages})
+		}
 	}
 	return out, nil
+}
+
+// supportsMultimodalFunctionResponse reports whether the model accepts inline
+// image parts directly inside functionResponse.parts (Gemini 3+ and newer).
+// Older Gemini 1.x/2.x models expect tool-result images in a following user turn.
+func supportsMultimodalFunctionResponse(modelID string) bool {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	id = strings.TrimPrefix(id, "models/")
+	if strings.HasPrefix(id, "gemini-1") || strings.HasPrefix(id, "gemini-2") {
+		return false
+	}
+	return true
+}
+
+func (d *driver) decodeImageBlob(img *ai.Image) (*blob, error) {
+	decoded, err := base64.StdEncoding.DecodeString(img.Data)
+	if err != nil {
+		return nil, &ai.Error{
+			Driver:  d.Name(),
+			Kind:    ai.KindInvalidRequest,
+			Message: fmt.Sprintf("image %q is not valid base64", img.FileName),
+			Err:     err,
+		}
+	}
+	return &blob{MIMEType: img.MediaType, Data: decoded}, nil
 }
 
 // contentParts converts message content. Gemini takes image bytes rather than
 // base64 text, so a corrupt attachment is reported here instead of failing as
 // an opaque server-side rejection.
-func (d *driver) contentParts(c ai.Content) ([]*part, error) {
+func (d *driver) contentParts(c ai.Content) ([]*part, []*part, error) {
 	parts := make([]*part, 0, len(c))
+	var trailingImages []*part
+	inlineToolImages := supportsMultimodalFunctionResponse(d.model.ID)
+
 	for _, block := range c {
 		switch block.Type {
 		case ai.BlockText:
@@ -142,16 +173,11 @@ func (d *driver) contentParts(c ai.Content) ([]*part, error) {
 			if block.Image == nil {
 				continue
 			}
-			decoded, err := base64.StdEncoding.DecodeString(block.Image.Data)
+			b, err := d.decodeImageBlob(block.Image)
 			if err != nil {
-				return nil, &ai.Error{
-					Driver:  d.Name(),
-					Kind:    ai.KindInvalidRequest,
-					Message: fmt.Sprintf("image %q is not valid base64", block.Image.FileName),
-					Err:     err,
-				}
+				return nil, nil, err
 			}
-			parts = append(parts, &part{InlineData: &blob{MIMEType: block.Image.MediaType, Data: decoded}})
+			parts = append(parts, &part{InlineData: b})
 		case ai.BlockToolCall:
 			if block.ToolCall == nil {
 				continue
@@ -176,10 +202,34 @@ func (d *driver) contentParts(c ai.Content) ([]*part, error) {
 			if err := json.Unmarshal([]byte(r.Text()), &response); err != nil {
 				response = map[string]any{"result": r.Text()}
 			}
-			parts = append(parts, &part{FunctionResponse: &functionResponse{
+			fr := &functionResponse{
 				ID: r.ToolCallID, Name: r.ToolName, Response: response,
-			}})
+			}
+			if r.Content.HasImages() {
+				var imgBlobs []*blob
+				for _, inner := range r.Content {
+					if inner.Type != ai.BlockImage || inner.Image == nil {
+						continue
+					}
+					b, err := d.decodeImageBlob(inner.Image)
+					if err != nil {
+						return nil, nil, err
+					}
+					imgBlobs = append(imgBlobs, b)
+				}
+				if inlineToolImages {
+					for _, b := range imgBlobs {
+						fr.Parts = append(fr.Parts, &functionResponsePart{InlineData: b})
+					}
+				} else if len(imgBlobs) > 0 {
+					trailingImages = append(trailingImages, &part{Text: fmt.Sprintf("Images returned by tool call %s:", r.ToolCallID)})
+					for _, b := range imgBlobs {
+						trailingImages = append(trailingImages, &part{InlineData: b})
+					}
+				}
+			}
+			parts = append(parts, &part{FunctionResponse: fr})
 		}
 	}
-	return parts, nil
+	return parts, trailingImages, nil
 }

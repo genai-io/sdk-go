@@ -10,12 +10,12 @@ import (
 // validate checks a call against what the model can actually do, before it
 // reaches the network.
 //
-// It reports what a caller wrote and this model cannot take — an image in a
-// tool result on a protocol that carries only text there, a sampling extension
-// the protocol has nowhere to put. It says nothing about thinking or reasoning
-// blocks, which are the model's own state rather than the caller's: the ones
-// this model cannot replay are dropped on the way out, so a conversation stays
-// sendable to whichever model is asked next.
+// It reports what a caller wrote and this model cannot take — an image on a
+// text-only model, a sampling extension the protocol has nowhere to put. It
+// says nothing about thinking or reasoning blocks, which are the model's own
+// state rather than the caller's: the ones this model cannot replay are
+// dropped on the way out, so a conversation stays sendable to whichever model
+// is asked next.
 func (m Model) validate(req *Request) error {
 	if !m.Stage.Available() {
 		msg := fmt.Sprintf("model %s is retired and no longer serves requests", m)
@@ -169,14 +169,7 @@ func validateSettings(req *Request) error {
 	return nil
 }
 
-func (m Model) validateProtocolBlock(block Block) error {
-	// Gemini takes no image in a tool result. Sending one drops it silently,
-	// and a model asked about a picture it was never shown answers anyway.
-	// Chat carries it in a user message after the results.
-	if m.API.googleFamily() && block.Type == BlockToolResult && block.ToolResult != nil &&
-		block.ToolResult.Content.HasImages() {
-		return fmt.Errorf("the Gemini protocol carries only text in a tool result")
-	}
+func (m Model) validateProtocolBlock(_ Block) error {
 	// Thinking and reasoning are not checked here: they are the model's own
 	// state, and strip drops the ones this model cannot replay before anything
 	// reaches this point. Refusing over them would make switching model

@@ -63,12 +63,40 @@ func serve() {
 		})
 
 	s.AddResource(&mcpsdk.Resource{URI: "file:///tmp/notes.md", Name: "notes", MIMEType: "text/markdown"},
-		func(context.Context, *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
-			return &mcpsdk.ReadResourceResult{}, nil
+		func(_ context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
+			return &mcpsdk.ReadResourceResult{
+				Contents: []*mcpsdk.ResourceContents{
+					{URI: req.Params.URI, MIMEType: "text/markdown", Text: "# Notes\nHello from MCP resource."},
+				},
+			}, nil
 		})
-	s.AddPrompt(&mcpsdk.Prompt{Name: "review", Description: "Review a diff."},
-		func(context.Context, *mcpsdk.GetPromptRequest) (*mcpsdk.GetPromptResult, error) {
-			return &mcpsdk.GetPromptResult{}, nil
+	s.AddResourceTemplate(&mcpsdk.ResourceTemplate{
+		URITemplate: "onto://entity/{id}",
+		Name:        "entity",
+		Description: "Read an ontology entity",
+		MIMEType:    "application/json",
+	}, func(_ context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
+		return &mcpsdk.ReadResourceResult{
+			Contents: []*mcpsdk.ResourceContents{
+				{URI: req.Params.URI, MIMEType: "application/json", Text: `{"uri":"` + req.Params.URI + `"}`},
+			},
+		}, nil
+	})
+	s.AddPrompt(&mcpsdk.Prompt{
+		Name:        "review",
+		Description: "Review a diff.",
+		Arguments: []*mcpsdk.PromptArgument{
+			{Name: "target", Description: "What to review", Required: true},
+		},
+	},
+		func(_ context.Context, req *mcpsdk.GetPromptRequest) (*mcpsdk.GetPromptResult, error) {
+			target := req.Params.Arguments["target"]
+			return &mcpsdk.GetPromptResult{
+				Description: "Review prompt",
+				Messages: []*mcpsdk.PromptMessage{
+					{Role: "user", Content: &mcpsdk.TextContent{Text: "Please review " + target}},
+				},
+			}, nil
 		})
 
 	if os.Getenv(notifyEnv) == "1" {
@@ -309,6 +337,33 @@ func TestAServerAlsoSaysWhatElseItOffers(t *testing.T) {
 	}
 	if len(prompts) != 1 || prompts[0].Name != "review" {
 		t.Fatalf("prompts = %+v, want the one the server offers", prompts)
+	}
+	if len(prompts[0].Arguments) != 1 || prompts[0].Arguments[0].Name != "target" || !prompts[0].Arguments[0].Required {
+		t.Fatalf("prompt args = %+v", prompts[0].Arguments)
+	}
+
+	templates, err := c.ResourceTemplates(t.Context())
+	if err != nil {
+		t.Fatalf("ResourceTemplates: %v", err)
+	}
+	if len(templates) != 1 || templates[0].URITemplate != "onto://entity/{id}" {
+		t.Fatalf("templates = %+v", templates)
+	}
+
+	contents, err := c.ReadResource(t.Context(), "file:///tmp/notes.md")
+	if err != nil {
+		t.Fatalf("ReadResource: %v", err)
+	}
+	if len(contents) != 1 || !strings.Contains(contents[0].Text, "Hello from MCP resource") {
+		t.Fatalf("ReadResource contents = %+v", contents)
+	}
+
+	rendered, err := c.GetPrompt(t.Context(), "review", map[string]string{"target": "PR #42"})
+	if err != nil {
+		t.Fatalf("GetPrompt: %v", err)
+	}
+	if len(rendered.Messages) != 1 || rendered.Messages[0].Content.Text() != "Please review PR #42" {
+		t.Fatalf("GetPrompt = %+v", rendered)
 	}
 }
 

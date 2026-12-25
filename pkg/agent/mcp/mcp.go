@@ -248,6 +248,12 @@ func content(blocks []mcpsdk.Content) ai.Content {
 				MediaType: b.MIMEType,
 				Data:      base64.StdEncoding.EncodeToString(b.Data),
 			}))
+		case *mcpsdk.EmbeddedResource:
+			if b.Resource != nil && b.Resource.Text != "" {
+				out = append(out, ai.TextBlock(b.Resource.Text))
+			} else if b.Resource != nil {
+				out = append(out, ai.TextBlock(fmt.Sprintf("(embedded resource %s, %s)", b.Resource.URI, b.Resource.MIMEType)))
+			}
 		default:
 			out = append(out, ai.TextBlock(fmt.Sprintf("(%T, which this client cannot pass on)", block)))
 		}
@@ -263,8 +269,7 @@ func errorText(c ai.Content) string {
 	return "the tool reported an error and said nothing about it"
 }
 
-// Resource is something a server offers to read. Not a tool: the model cannot
-// call it, and what to do with one is the application's.
+// Resource is something a server offers to read.
 type Resource struct {
 	URI         string
 	Name        string
@@ -273,14 +278,49 @@ type Resource struct {
 	MediaType string
 }
 
-// Prompt is a prompt template a server offers, for a person to pick.
+// ResourceTemplate is a URI template a server offers for parameterized resources.
+type ResourceTemplate struct {
+	URITemplate string
+	Name        string
+	Description string
+	MediaType   string
+}
+
+// ResourceContent is one item returned by ReadResource.
+type ResourceContent struct {
+	URI       string
+	MediaType string
+	Text      string
+	Blob      []byte
+}
+
+// PromptArgument describes one parameter accepted by a Prompt.
+type PromptArgument struct {
+	Name        string
+	Description string
+	Required    bool
+}
+
+// Prompt is a prompt template a server offers, for a person or agent to invoke.
 type Prompt struct {
 	Name        string
 	Description string
+	Arguments   []PromptArgument
 }
 
-// Resources is what this server offers to read. Reading one is not here:
-// turning a resource into ai.Message has decisions no caller has asked for yet.
+// PromptMessage is one rendered message returned by GetPrompt.
+type PromptMessage struct {
+	Role    ai.Role
+	Content ai.Content
+}
+
+// PromptResult is the expanded prompt returned by GetPrompt.
+type PromptResult struct {
+	Description string
+	Messages    []PromptMessage
+}
+
+// Resources lists the static resources advertised by the server.
 func (c *Client) Resources(ctx context.Context) ([]Resource, error) {
 	var out []Resource
 	for r, err := range c.session.Resources(ctx, nil) {
@@ -292,14 +332,96 @@ func (c *Client) Resources(ctx context.Context) ([]Resource, error) {
 	return out, nil
 }
 
-// Prompts is what this server offers as templates.
+// ResourceTemplates lists the URI templates advertised by the server.
+func (c *Client) ResourceTemplates(ctx context.Context) ([]ResourceTemplate, error) {
+	var out []ResourceTemplate
+	for t, err := range c.session.ResourceTemplates(ctx, nil) {
+		if err != nil {
+			return nil, fmt.Errorf("mcp: listing resource templates on %s: %w", c.server.describe(), err)
+		}
+		out = append(out, ResourceTemplate{
+			URITemplate: t.URITemplate,
+			Name:        t.Name,
+			Description: t.Description,
+			MediaType:   t.MIMEType,
+		})
+	}
+	return out, nil
+}
+
+// ReadResource fetches the contents of one resource URI from the server.
+func (c *Client) ReadResource(ctx context.Context, uri string) ([]ResourceContent, error) {
+	res, err := c.session.ReadResource(ctx, &mcpsdk.ReadResourceParams{URI: uri})
+	if err != nil {
+		return nil, fmt.Errorf("mcp: reading resource %s on %s: %w", uri, c.server.describe(), err)
+	}
+	out := make([]ResourceContent, 0, len(res.Contents))
+	for _, item := range res.Contents {
+		if item == nil {
+			continue
+		}
+		out = append(out, ResourceContent{
+			URI:       item.URI,
+			MediaType: item.MIMEType,
+			Text:      item.Text,
+			Blob:      item.Blob,
+		})
+	}
+	return out, nil
+}
+
+// Prompts lists the prompt templates advertised by the server.
 func (c *Client) Prompts(ctx context.Context) ([]Prompt, error) {
 	var out []Prompt
 	for p, err := range c.session.Prompts(ctx, nil) {
 		if err != nil {
 			return nil, fmt.Errorf("mcp: listing prompts on %s: %w", c.server.describe(), err)
 		}
-		out = append(out, Prompt{Name: p.Name, Description: p.Description})
+		args := make([]PromptArgument, 0, len(p.Arguments))
+		for _, a := range p.Arguments {
+			if a == nil {
+				continue
+			}
+			args = append(args, PromptArgument{
+				Name:        a.Name,
+				Description: a.Description,
+				Required:    a.Required,
+			})
+		}
+		out = append(out, Prompt{Name: p.Name, Description: p.Description, Arguments: args})
 	}
 	return out, nil
+}
+
+// GetPrompt resolves a prompt template on the server with optional string arguments.
+func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]string) (*PromptResult, error) {
+	res, err := c.session.GetPrompt(ctx, &mcpsdk.GetPromptParams{
+		Name:      name,
+		Arguments: args,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mcp: getting prompt %s on %s: %w", name, c.server.describe(), err)
+	}
+	msgs := make([]PromptMessage, 0, len(res.Messages))
+	for _, m := range res.Messages {
+		if m == nil {
+			continue
+		}
+		role := ai.RoleUser
+		if m.Role == "assistant" {
+			role = ai.RoleAssistant
+		}
+		var blocks []mcpsdk.Content
+		if m.Content != nil {
+			blocks = []mcpsdk.Content{m.Content}
+		}
+		msgs = append(msgs, PromptMessage{
+			Role:    role,
+			Content: content(blocks),
+		})
+	}
+	return &PromptResult{
+		Description: res.Description,
+		Messages:    msgs,
+	}, nil
 }

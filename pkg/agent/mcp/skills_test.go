@@ -46,8 +46,19 @@ func registerTestSkillsServer(s *mcpsdk.Server) {
 		dynBody     = "live checklist"
 		tamperedURI = "skill://deploy/tampered/SKILL.md"
 		tamperedTxt = "actual tampered content"
+		multiURI    = "skill://deploy/multi/SKILL.md"
 		privateURI  = "skill://deploy/private/SKILL.md"
 	)
+
+	s.AddResource(&mcpsdk.Resource{URI: multiURI, Name: "multi", MIMEType: "text/markdown"},
+		func(_ context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
+			return &mcpsdk.ReadResourceResult{
+				Contents: []*mcpsdk.ResourceContents{
+					{URI: req.Params.URI, Text: "part1"},
+					{URI: req.Params.URI, Text: "part2"},
+				},
+			}, nil
+		})
 
 	s.AddResource(&mcpsdk.Resource{URI: releaseURI, Name: "release", MIMEType: "text/markdown"},
 		func(_ context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
@@ -202,16 +213,35 @@ func TestSkillsExtensionDiscoveryVerificationAndMeta(t *testing.T) {
 	if _, err := c.ReadSkillInstructions(t.Context(), skills[1]); !errors.Is(err, mcp.ErrIntegrityMismatch) {
 		t.Fatalf("tampered skill err = %v, want ErrIntegrityMismatch", err)
 	}
-	// Wrong byte size or unsupported digest algorithm must also fail closed.
+	// Wrong byte size, negative size, missing digest, unsupported digest, Blob+Text smuggling,
+	// multiple items, and missing manifest entry must all fail closed with ErrIntegrityMismatch.
 	wrongSize := primary
 	wrongSize.Size = primary.Size + 10
 	if _, err := c.ReadVerifiedResource(t.Context(), wrongSize); !errors.Is(err, mcp.ErrIntegrityMismatch) {
 		t.Fatalf("wrong size err = %v, want ErrIntegrityMismatch", err)
 	}
+	negSize := primary
+	negSize.Size = -1
+	if _, err := c.ReadVerifiedResource(t.Context(), negSize); !errors.Is(err, mcp.ErrIntegrityMismatch) {
+		t.Fatalf("negative size err = %v, want ErrIntegrityMismatch", err)
+	}
+	noDigest := primary
+	noDigest.Digest = ""
+	if _, err := c.ReadVerifiedResource(t.Context(), noDigest); !errors.Is(err, mcp.ErrIntegrityMismatch) {
+		t.Fatalf("empty digest err = %v, want ErrIntegrityMismatch", err)
+	}
 	badAlg := primary
 	badAlg.Digest = "md5:deadbeef"
 	if _, err := c.ReadVerifiedResource(t.Context(), badAlg); !errors.Is(err, mcp.ErrIntegrityMismatch) {
 		t.Fatalf("bad digest alg err = %v, want ErrIntegrityMismatch", err)
+	}
+	multiRes := mcp.SkillResource{URI: "skill://deploy/multi/SKILL.md", Digest: "dynamic"}
+	if _, err := c.ReadVerifiedResource(t.Context(), multiRes); !errors.Is(err, mcp.ErrIntegrityMismatch) {
+		t.Fatalf("multi-item resource err = %v, want ErrIntegrityMismatch", err)
+	}
+	noManifestSkill := mcp.Skill{URI: primary.URI, Name: "nomani"}
+	if _, err := c.ReadSkillInstructions(t.Context(), noManifestSkill); !errors.Is(err, mcp.ErrIntegrityMismatch) {
+		t.Fatalf("missing manifest entry err = %v, want ErrIntegrityMismatch", err)
 	}
 
 	// skills/get fetches a single unlisted skill by URI.

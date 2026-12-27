@@ -22,7 +22,8 @@ const (
 	MethodSkillsList = "skills/list"
 	MethodSkillsGet  = "skills/get"
 
-	maxSkillListPages = 64
+	maxSkillListPages     = 64
+	maxSkillResourceBytes = 2 << 20 // 2 MiB cap protects host memory on remote reads
 )
 
 // ErrIntegrityMismatch reports that a fetched skill resource did not match the
@@ -74,7 +75,8 @@ func (s Skill) Summary() string {
 }
 
 // PrimaryResource returns the manifest entry matching the skill's primary URI
-// (typically SKILL.md), falling back to a synthetic descriptor for s.URI.
+// (typically SKILL.md). It returns false when the manifest omits an explicit
+// resource entry so integrity verification is never bypassed.
 func (s Skill) PrimaryResource() (SkillResource, bool) {
 	if s.URI != "" {
 		for _, r := range s.Resources {
@@ -87,9 +89,6 @@ func (s Skill) PrimaryResource() (SkillResource, bool) {
 		if strings.HasSuffix(r.URI, "/SKILL.md") || r.URI == "SKILL.md" {
 			return r, true
 		}
-	}
-	if s.URI != "" {
-		return SkillResource{URI: s.URI}, true
 	}
 	return SkillResource{}, false
 }
@@ -189,6 +188,7 @@ func (c *Client) Skills(ctx context.Context) ([]Skill, error) {
 			out = append(out, normalizeSkill(s))
 		}
 		if res.NextCursor == "" {
+			cursor = ""
 			break
 		}
 		if visited[res.NextCursor] {
@@ -196,6 +196,9 @@ func (c *Client) Skills(ctx context.Context) ([]Skill, error) {
 		}
 		visited[res.NextCursor] = true
 		cursor = res.NextCursor
+	}
+	if cursor != "" {
+		return nil, fmt.Errorf("mcp: skills/list exceeded %d pages on %s", maxSkillListPages, c.server.describe())
 	}
 	return out, nil
 }
@@ -232,7 +235,7 @@ func (c *Client) GetSkill(ctx context.Context, uri string) (*Skill, error) {
 }
 
 // ReadVerifiedResource fetches a skill resource via resources/read and verifies
-// its byte size and SHA-256 digest against the manifest entry.
+// its framing, byte size, and SHA-256 digest against the manifest entry.
 func (c *Client) ReadVerifiedResource(ctx context.Context, res SkillResource) (*ResourceContent, error) {
 	if strings.TrimSpace(res.URI) == "" {
 		return nil, errors.New("mcp: skill resource URI is required")
@@ -241,14 +244,21 @@ func (c *Client) ReadVerifiedResource(ctx context.Context, res SkillResource) (*
 	if err != nil {
 		return nil, err
 	}
-	if len(items) == 0 {
-		return nil, fmt.Errorf("mcp: empty resource %s on %s", res.URI, c.server.describe())
+	return validateResourceContent(res, items)
+}
+
+func validateResourceContent(res SkillResource, items []ResourceContent) (*ResourceContent, error) {
+	if len(items) != 1 {
+		return nil, fmt.Errorf("%w: %s returned %d content items, want 1", ErrIntegrityMismatch, res.URI, len(items))
 	}
 	item := items[0]
-	payload := item.Blob
-	if len(payload) == 0 {
-		payload = []byte(item.Text)
+	if item.URI != "" && item.URI != res.URI {
+		return nil, fmt.Errorf("%w: returned URI %q does not match requested %q", ErrIntegrityMismatch, item.URI, res.URI)
 	}
+	if item.Text != "" && len(item.Blob) > 0 {
+		return nil, fmt.Errorf("%w: %s returned both text and blob content", ErrIntegrityMismatch, res.URI)
+	}
+	payload := resourcePayload(item)
 	if err := verifyResourceIntegrity(res, payload); err != nil {
 		return nil, err
 	}
@@ -259,28 +269,38 @@ func (c *Client) ReadVerifiedResource(ctx context.Context, res SkillResource) (*
 func (c *Client) ReadSkillInstructions(ctx context.Context, s Skill) (string, error) {
 	primary, ok := s.PrimaryResource()
 	if !ok {
-		return "", fmt.Errorf("mcp: skill %q has no primary resource URI", s.DisplayName())
+		return "", fmt.Errorf("%w: skill %q manifest is missing its primary resource entry", ErrIntegrityMismatch, s.DisplayName())
 	}
 	item, err := c.ReadVerifiedResource(ctx, primary)
 	if err != nil {
 		return "", err
 	}
-	if item.Text != "" {
-		return item.Text, nil
+	return string(resourcePayload(*item)), nil
+}
+
+func resourcePayload(item ResourceContent) []byte {
+	if len(item.Blob) > 0 {
+		return item.Blob
 	}
-	return string(item.Blob), nil
+	return []byte(item.Text)
 }
 
 func verifyResourceIntegrity(res SkillResource, payload []byte) error {
+	if len(payload) > maxSkillResourceBytes {
+		return fmt.Errorf("%w: %s payload %d bytes exceeds limit (%d)", ErrIntegrityMismatch, res.URI, len(payload), maxSkillResourceBytes)
+	}
+	if res.Size < 0 {
+		return fmt.Errorf("%w: %s negative declared size %d", ErrIntegrityMismatch, res.URI, res.Size)
+	}
 	digest := strings.TrimSpace(res.Digest)
 	if strings.EqualFold(digest, "dynamic") {
 		return nil
 	}
+	if digest == "" {
+		return fmt.Errorf("%w: %s missing required digest in skill manifest", ErrIntegrityMismatch, res.URI)
+	}
 	if res.Size > 0 && int64(len(payload)) != res.Size {
 		return fmt.Errorf("%w: %s size got %d bytes, want %d", ErrIntegrityMismatch, res.URI, len(payload), res.Size)
-	}
-	if digest == "" {
-		return nil
 	}
 	hexWant, ok := strings.CutPrefix(strings.ToLower(digest), "sha256:")
 	if !ok || len(hexWant) != sha256.Size*2 {

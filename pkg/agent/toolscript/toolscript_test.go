@@ -159,6 +159,15 @@ func TestRunToolErrorCatchableAndPropagated(t *testing.T) {
 	if rr2 == nil || rr2.Logs != "before boom" || len(rr2.Calls) != 1 || rr2.Calls[0].Error == "" {
 		t.Fatalf("partial RunResult = %+v", rr2)
 	}
+
+	// Repeated rapid rejection + immediate return must never panic on runtime teardown.
+	for range 25 {
+		if _, err := Run(context.Background(), `
+			try { await tools.call("boom"); } catch (e) { return e.message; }
+		`, h, Options{}); err != nil {
+			t.Fatalf("rapid caught error failed: %v", err)
+		}
+	}
 }
 
 func TestRunTimeoutKillsInfiniteLoop(t *testing.T) {

@@ -159,6 +159,31 @@ func TestRunToolErrorCatchableAndPropagated(t *testing.T) {
 	if rr2 == nil || rr2.Logs != "before boom" || len(rr2.Calls) != 1 || rr2.Calls[0].Error == "" {
 		t.Fatalf("partial RunResult = %+v", rr2)
 	}
+
+	// Repeated rapid rejection + immediate return must never panic on runtime teardown.
+	for range 25 {
+		if _, err := Run(context.Background(), `
+			try { await tools.call("boom"); } catch (e) { return e.message; }
+		`, h, Options{}); err != nil {
+			t.Fatalf("rapid caught error failed: %v", err)
+		}
+	}
+
+	// Repeated rapid resolution + Promise.all early rejection must never panic on teardown.
+	for range 25 {
+		if rr, err := Run(context.Background(), `return await tools.call("ok");`, h, Options{}); err != nil || rr.Value != "ok" {
+			t.Fatalf("rapid resolution failed: rr=%+v err=%v", rr, err)
+		}
+		if _, err := Run(context.Background(), `
+			try {
+				await Promise.all([tools.call("boom"), tools.call("ok"), tools.call("ok")]);
+			} catch (e) {
+				return e.message;
+			}
+		`, h, Options{}); err != nil {
+			t.Fatalf("Promise.all early rejection failed: %v", err)
+		}
+	}
 }
 
 func TestRunTimeoutKillsInfiniteLoop(t *testing.T) {

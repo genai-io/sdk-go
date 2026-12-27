@@ -112,7 +112,7 @@ func (o Options) withDefaults() Options {
 }
 
 // Run executes an async JavaScript body in a fresh QuickJS Wasm sandbox.
-func Run(ctx context.Context, code string, handler Handler, opts Options) (*RunResult, error) {
+func Run(ctx context.Context, code string, handler Handler, opts Options) (res *RunResult, retErr error) {
 	if handler == nil {
 		return nil, errors.New("toolscript: handler is required")
 	}
@@ -155,6 +155,17 @@ func Run(ctx context.Context, code string, handler Handler, opts Options) (*RunR
 		cancel()
 		wg.Wait()
 		rt.Close()
+	}()
+	// Recover qjs.ErrRuntimeUnusable if runCtx expires while formatting or freeing val.
+	defer func() {
+		if r := recover(); r != nil {
+			if rerr, ok := r.(error); ok && errors.Is(rerr, qjs.ErrRuntimeUnusable) {
+				res = buildResult("", logs, &callsMu, &calls, start)
+				retErr = formatEvalError(runCtx, opts.Timeout, rerr)
+				return
+			}
+			panic(r)
+		}
 	}()
 
 	qctx := rt.Context()
@@ -335,7 +346,6 @@ func bindSandboxGlobals(
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-runCtx.Done():
-				settleIfUsable(rt, this, "", runCtx.Err())
 				return
 			}
 
@@ -359,7 +369,7 @@ func bindSandboxGlobals(
 				opts.OnCallEnd(CallEvent{Index: idx, Name: name, Duration: dur, Err: callErr})
 			}
 
-			settleIfUsable(rt, this, out, callErr)
+			settleIfUsable(runCtx, rt, this, out, callErr)
 		}()
 	})
 
@@ -410,10 +420,19 @@ func rejectWithError(this *qjs.This, err error) {
 	_ = this.Promise().Reject(jsErr)
 }
 
-func settleIfUsable(rt *qjs.Runtime, this *qjs.This, out string, err error) {
-	if !rt.IsUsable() {
+func settleIfUsable(runCtx context.Context, rt *qjs.Runtime, this *qjs.This, out string, err error) {
+	if runCtx.Err() != nil || !rt.IsUsable() {
 		return
 	}
+	// QuickJS panics with qjs.ErrRuntimeUnusable if runCtx cancels between
+	// Resolve/Reject waking Eval and deferred Free() releasing the temp handle.
+	defer func() {
+		if r := recover(); r != nil {
+			if rerr, ok := r.(error); !ok || !errors.Is(rerr, qjs.ErrRuntimeUnusable) {
+				panic(r)
+			}
+		}
+	}()
 	if err != nil {
 		jsErr := this.Context().NewError(err)
 		defer jsErr.Free()

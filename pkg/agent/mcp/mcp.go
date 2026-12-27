@@ -93,7 +93,11 @@ func Connect(ctx context.Context, s Server) (*Client, error) {
 	}
 
 	c := &Client{server: s, done: make(chan struct{})}
-	clientOpts := &mcpsdk.ClientOptions{}
+	caps := &mcpsdk.ClientCapabilities{}
+	caps.AddExtension(SkillsExtensionID, nil)
+	clientOpts := &mcpsdk.ClientOptions{
+		Capabilities: caps,
+	}
 	if s.OnToolsChanged != nil {
 		clientOpts.ToolListChangedHandler = func(context.Context, *mcpsdk.ToolListChangedRequest) {
 			// A server may announce a change while the handshake is still in
@@ -105,7 +109,12 @@ func Connect(ctx context.Context, s Server) (*Client, error) {
 		}
 	}
 
-	session, err := mcpsdk.NewClient(implementation, clientOpts).Connect(ctx, transport, nil)
+	rawClient := mcpsdk.NewClient(implementation, clientOpts)
+	if err := registerSkillMethods(rawClient); err != nil {
+		return nil, fmt.Errorf("mcp: registering extension methods for %s: %w", s.describe(), err)
+	}
+
+	session, err := rawClient.Connect(ctx, transport, nil)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: connecting to %s: %w", s.describe(), err)
 	}
@@ -292,6 +301,7 @@ type ResourceContent struct {
 	MediaType string
 	Text      string
 	Blob      []byte
+	Meta      map[string]any
 }
 
 // PromptArgument describes one parameter accepted by a Prompt.
@@ -365,6 +375,7 @@ func (c *Client) ReadResource(ctx context.Context, uri string) ([]ResourceConten
 			MediaType: item.MIMEType,
 			Text:      item.Text,
 			Blob:      item.Blob,
+			Meta:      cloneMeta(item.Meta),
 		})
 	}
 	return out, nil

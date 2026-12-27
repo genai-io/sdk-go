@@ -23,7 +23,14 @@ const (
 	serverEnv = "SDK_GO_MCP_TEST_SERVER"
 	// notifyEnv makes that server add a tool once a client is connected.
 	notifyEnv = "SDK_GO_MCP_TEST_NOTIFY"
+	// skillsEnv makes that server advertise SEP-2640 skills and custom methods.
+	skillsEnv = "SDK_GO_MCP_TEST_SKILLS"
 )
+
+func testBinaryPath(t *testing.T) string {
+	t.Helper()
+	return os.Args[0]
+}
 
 func TestMain(m *testing.M) {
 	if os.Getenv(serverEnv) == "1" {
@@ -38,7 +45,18 @@ type greetArgs struct {
 }
 
 func serve() {
-	s := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "test-server", Version: "v1"}, nil)
+	var serverOpts *mcpsdk.ServerOptions
+	if os.Getenv(skillsEnv) == "1" {
+		caps := &mcpsdk.ServerCapabilities{
+			Resources: &mcpsdk.ResourceCapabilities{},
+		}
+		caps.AddExtension(mcp.SkillsExtensionID, map[string]any{"directoryRead": false})
+		serverOpts = &mcpsdk.ServerOptions{Capabilities: caps}
+	}
+	s := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "test-server", Version: "v1"}, serverOpts)
+	if os.Getenv(skillsEnv) == "1" {
+		registerTestSkillsServer(s)
+	}
 
 	mcpsdk.AddTool(s, &mcpsdk.Tool{Name: "greet", Description: "Say hello to someone."},
 		func(_ context.Context, _ *mcpsdk.CallToolRequest, a greetArgs) (*mcpsdk.CallToolResult, any, error) {

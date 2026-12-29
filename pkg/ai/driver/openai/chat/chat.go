@@ -61,10 +61,20 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 		calls := toolCallSet{byIndex: make(map[int64]*ai.ToolCall)}
 		refused := false
 		complete := false
-		produced := false
+		hasOutput := false
 		done := false
+		var reasoningOpaque string
 
 		flush := func() bool {
+			if reasoningOpaque != "" {
+				if !yield(ai.Delta{Block: ai.ReasoningBlock(ai.ReasoningItem{
+					API:              ai.APIOpenAIChat,
+					Model:            d.model.ID,
+					EncryptedContent: reasoningOpaque,
+				})}, nil) {
+					return false
+				}
+			}
 			for _, call := range calls.inOrder {
 				if !yield(ai.Delta{Block: ai.ToolCallBlock(*call)}, nil) {
 					return false
@@ -98,21 +108,23 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 			}
 
 			for _, choice := range chunk.Choices {
-				if text := reasoningText(choice.Delta.ReasoningContent, choice.Delta.Reasoning); text != "" {
-					produced = true
+				if opaque := decodeJSONString(choice.Delta.ReasoningOpaque); opaque != "" {
+					reasoningOpaque = opaque
+				}
+				if text := reasoningText(choice.Delta.ReasoningContent, choice.Delta.ReasoningText, choice.Delta.Reasoning); text != "" {
 					if !yield(ai.Delta{Block: ai.ThinkingBlock(text, "")}, nil) {
 						return
 					}
 				}
 				if choice.Delta.Content != "" {
-					produced = true
+					hasOutput = true
 					if !yield(ai.Delta{Block: ai.TextBlock(choice.Delta.Content)}, nil) {
 						return
 					}
 				}
 				if choice.Delta.Refusal != "" {
 					refused = true
-					produced = true
+					hasOutput = true
 					if !yield(ai.Delta{Block: ai.TextBlock(choice.Delta.Refusal), StopReason: ai.StopRefusal}, nil) {
 						return
 					}
@@ -128,8 +140,11 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				out.Model, out.ID = chunk.Model, chunk.ID
 
 				for _, tc := range choice.Delta.ToolCalls {
-					produced = true
-					if progress := calls.add(tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments); progress != nil {
+					if tc.ID != "" || tc.Function.Name != "" || tc.Function.Arguments != "" {
+						hasOutput = true
+					}
+					sig := toolCallThoughtSignature(tc.ExtraContent)
+					if progress := calls.add(tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments, sig); progress != nil {
 						if !yield(ai.Delta{Progress: progress}, nil) {
 							return
 						}
@@ -159,7 +174,7 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 			}
 		}
 
-		if !complete && (!done || !produced) {
+		if !complete && (!done || !hasOutput) {
 			if flush() {
 				yield(ai.Delta{}, fail.WrapStream(io.ErrUnexpectedEOF))
 			}
@@ -177,12 +192,15 @@ type chatChunk struct {
 		Delta        struct {
 			Content          string          `json:"content"`
 			Refusal          string          `json:"refusal"`
-			ReasoningContent string          `json:"reasoning_content"`
+			ReasoningContent json.RawMessage `json:"reasoning_content"`
+			ReasoningText    json.RawMessage `json:"reasoning_text"`
+			ReasoningOpaque  json.RawMessage `json:"reasoning_opaque"`
 			Reasoning        json.RawMessage `json:"reasoning"`
 			ToolCalls        []struct {
-				Index    int64  `json:"index"`
-				ID       string `json:"id"`
-				Function struct {
+				Index        int64           `json:"index"`
+				ID           string          `json:"id"`
+				ExtraContent json.RawMessage `json:"extra_content"`
+				Function     struct {
 					Name      string `json:"name"`
 					Arguments string `json:"arguments"`
 				} `json:"function"`
@@ -206,7 +224,7 @@ type toolCallSet struct {
 	byIndex map[int64]*ai.ToolCall
 }
 
-func (s *toolCallSet) add(index int64, id, name, args string) *ai.Progress {
+func (s *toolCallSet) add(index int64, id, name, args string, sig []byte) *ai.Progress {
 	call := s.byIndex[index]
 	if known := s.byID(id); known != nil {
 		call = known
@@ -221,6 +239,9 @@ func (s *toolCallSet) add(index int64, id, name, args string) *ai.Progress {
 	}
 	if name != "" {
 		call.Name = name
+	}
+	if len(sig) > 0 {
+		call.Signature = slices.Clone(sig)
 	}
 	if args == "" || (args == call.Input && json.Valid([]byte(args))) {
 		return nil
@@ -276,18 +297,39 @@ func responsesOnly(endpoints []string) bool {
 	return slices.Contains(endpoints, "/responses") && !slices.Contains(endpoints, "/chat/completions")
 }
 
-func reasoningText(reasoningContent string, reasoning json.RawMessage) string {
-	if reasoningContent != "" {
-		return reasoningContent
+func reasoningText(fields ...json.RawMessage) string {
+	for _, raw := range fields {
+		if s := decodeJSONString(raw); s != "" {
+			return s
+		}
 	}
-	if len(reasoning) == 0 {
+	return ""
+}
+
+func decodeJSONString(raw json.RawMessage) string {
+	if len(raw) == 0 {
 		return ""
 	}
 	var text string
-	if json.Unmarshal(reasoning, &text) != nil {
+	if json.Unmarshal(raw, &text) != nil {
 		return ""
 	}
 	return text
+}
+
+func toolCallThoughtSignature(raw json.RawMessage) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var extra struct {
+		Google struct {
+			ThoughtSignature []byte `json:"thought_signature"`
+		} `json:"google"`
+	}
+	if json.Unmarshal(raw, &extra) != nil || len(extra.Google.ThoughtSignature) == 0 {
+		return nil
+	}
+	return extra.Google.ThoughtSignature
 }
 
 func mapFinishReason(reason string) ai.StopReason {

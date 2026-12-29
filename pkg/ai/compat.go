@@ -67,6 +67,11 @@ type OpenAIChatCompat struct {
 	// thinking-enabled request whose history omits it.
 	ReasoningContent bool `json:"reasoning_content,omitempty"`
 
+	// ReasoningOpaque replays Copilot-style reasoning_opaque / reasoning_text
+	// on assistant messages and extra_content.google.thought_signature on tool
+	// calls so reasoning models keep continuity across multi-turn tool loops.
+	ReasoningOpaque bool `json:"reasoning_opaque,omitempty"`
+
 	// FlattenUserText joins text-only user messages into a string for endpoints
 	// that require it. Multi-block messages otherwise keep their text parts.
 	FlattenUserText bool `json:"flatten_user_text,omitempty"`

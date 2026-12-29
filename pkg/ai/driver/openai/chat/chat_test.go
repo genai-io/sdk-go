@@ -376,11 +376,12 @@ func TestReasoningIsReadUnderEitherKey(t *testing.T) {
 		delta string
 	}{
 		{"reasoning_content", `{"reasoning_content":"weighing it up"}`},
+		{"reasoning_text", `{"reasoning_text":"weighing it up"}`},
 		{"reasoning", `{"reasoning":"weighing it up"}`},
 		{"reasoning object is not text", `{"reasoning":{"effort":"high"},"reasoning_content":"weighing it up"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := sse(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":`+tc.delta+`}]}`, "[DONE]")
+			s := sse(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":`+tc.delta+`,"finish_reason":"stop"}]}`, "[DONE]")
 			deltas, err := collect(t, context.Background(), driverFor(t, ai.Config{Model: ai.Model{BaseURL: s.URL}}))
 			if err != nil {
 				t.Fatalf("stream: %v", err)
@@ -395,7 +396,7 @@ func TestReasoningIsReadUnderEitherKey(t *testing.T) {
 // A model with no reasoning ladder can still be served by an endpoint that
 // reasons anyway. Gating on the rung threw that away.
 func TestReasoningIsKeptFromAModelThatDeclaresNoLadder(t *testing.T) {
-	s := sse(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"reasoning":"thinking out loud"}}]}`, "[DONE]")
+	s := sse(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"reasoning":"thinking out loud"},"finish_reason":"stop"}]}`, "[DONE]")
 	d := driverFor(t, ai.Config{Model: ai.Model{BaseURL: s.URL, ID: "local-model"}})
 	deltas, err := collect(t, context.Background(), d)
 	if err != nil {
@@ -403,6 +404,168 @@ func TestReasoningIsKeptFromAModelThatDeclaresNoLadder(t *testing.T) {
 	}
 	if got := thinking(deltas); got != "thinking out loud" {
 		t.Errorf("thinking = %q, want it kept: the endpoint sent it", got)
+	}
+}
+
+func TestCopilotReasoningOpaqueAndThoughtSignatureRoundTrip(t *testing.T) {
+	// "c2lnLWdvb2dsZS0x" == base64("sig-google-1"), "c2lnLWdvb2dsZS0y" == base64("sig-google-2")
+	const sig1B64 = "c2lnLWdvb2dsZS0x"
+	const sig2B64 = "c2lnLWdvb2dsZS0y"
+	var (
+		mu     sync.Mutex
+		bodies []string
+		step   int
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		cur := step
+		step++
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if cur == 0 {
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"model\":\"gemini-4-neon\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\"checking repo\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"model\":\"gemini-4-neon\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_opaque\":\"opaque-first\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"model\":\"gemini-4-neon\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"gh\",\"arguments\":\"{\\\"q\\\":1}\"},\"extra_content\":{\"google\":{\"thought_signature\":\""+sig1B64+"\"}}},{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\" }}]}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"model\":\"gemini-4-neon\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\""+sig2B64+"\"}}}],\"reasoning_opaque\":\"opaque-final\"},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"c2\",\"model\":\"gemini-4-neon\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	model := ai.Model{
+		ID:      "gemini-4-neon",
+		API:     ai.APIOpenAIChat,
+		BaseURL: server.URL,
+		Compat:  ai.OpenAIChatCompat{Thinking: ai.ThinkingEffort, ReasoningOpaque: true},
+	}
+	d := driverFor(t, ai.Config{Model: model})
+	client := ai.NewClientWithDriver(d, model)
+
+	first, err := client.Complete(context.Background(), []ai.Message{ai.UserMessage("check")})
+	if err != nil {
+		t.Fatalf("first turn: %v", err)
+	}
+	if first.Thinking() != "checking repo" {
+		t.Fatalf("thinking = %q, want checking repo", first.Thinking())
+	}
+	items := first.Content.ReasoningItems()
+	if len(items) != 1 || items[0].API != ai.APIOpenAIChat || items[0].Model != "gemini-4-neon" || items[0].EncryptedContent != "opaque-final" {
+		t.Fatalf("reasoning items = %+v, want single openai-chat gemini-4-neon opaque-final", items)
+	}
+	calls := first.ToolCalls()
+	if len(calls) != 2 || string(calls[0].Signature) != "sig-google-1" || string(calls[1].Signature) != "sig-google-2" {
+		t.Fatalf("tool calls = %+v, want decoded raw bytes sig-google-1 and sig-google-2", calls)
+	}
+
+	history := []ai.Message{
+		ai.UserMessage("check"),
+		first.Message(),
+		ai.ToolResultsMessage(
+			ai.ToolResult{ToolCallID: "call_1", ToolName: "gh", Content: ai.TextContent("ok")},
+			ai.ToolResult{ToolCallID: "call_2", ToolName: "ls", Content: ai.TextContent("ok")},
+		),
+	}
+	second, err := client.Complete(context.Background(), history)
+	if err != nil || second.Text() != "done" {
+		t.Fatalf("second turn: resp=%+v err=%v", second, err)
+	}
+
+	mu.Lock()
+	secondBody := bodies[1]
+	mu.Unlock()
+	for _, want := range []string{
+		`"reasoning_opaque":"opaque-final"`,
+		`"reasoning_text":"checking repo"`,
+		`"thought_signature":"` + sig1B64 + `"`,
+		`"thought_signature":"` + sig2B64 + `"`,
+	} {
+		if !strings.Contains(secondBody, want) {
+			t.Errorf("second request body missing %s:\n%s", want, secondBody)
+		}
+	}
+
+	plainModel := ai.Model{ID: "gpt-4.1", API: ai.APIOpenAIChat, BaseURL: server.URL}
+	plainClient := ai.NewClientWithDriver(driverFor(t, ai.Config{Model: plainModel}), plainModel)
+	if _, err := plainClient.Complete(context.Background(), history); err != nil {
+		t.Fatalf("plain model turn: %v", err)
+	}
+	mu.Lock()
+	plainBody := bodies[2]
+	mu.Unlock()
+	for _, forbidden := range []string{"reasoning_opaque", "reasoning_text", "thought_signature"} {
+		if strings.Contains(plainBody, forbidden) {
+			t.Errorf("plain model body leaked %s:\n%s", forbidden, plainBody)
+		}
+	}
+
+	claudeChat := ai.Model{
+		ID:      "claude-sonnet-4.5",
+		API:     ai.APIOpenAIChat,
+		BaseURL: server.URL,
+		Compat:  ai.OpenAIChatCompat{Thinking: ai.ThinkingEffort, ReasoningOpaque: true},
+	}
+	claudeClient := ai.NewClientWithDriver(driverFor(t, ai.Config{Model: claudeChat}), claudeChat)
+	if _, err := claudeClient.Complete(context.Background(), history); err != nil {
+		t.Fatalf("claude chat model turn: %v", err)
+	}
+	mu.Lock()
+	claudeBody := bodies[3]
+	mu.Unlock()
+	for _, forbidden := range []string{"reasoning_opaque", "reasoning_text", "thought_signature"} {
+		if strings.Contains(claudeBody, forbidden) {
+			t.Errorf("different ReasoningOpaque model leaked %s:\n%s", forbidden, claudeBody)
+		}
+	}
+}
+
+func TestNonStringReasoningExtensionsDoNotBreakReasoningContent(t *testing.T) {
+	s := sse(t,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"reasoning_opaque":{"nested":true},"reasoning_text":123,"reasoning_content":"kept"},"finish_reason":"stop"}]}`,
+		"[DONE]",
+	)
+	deltas, err := collect(t, context.Background(), driverFor(t, ai.Config{Model: ai.Model{BaseURL: s.URL}}))
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if got := thinking(deltas); got != "kept" {
+		t.Fatalf("thinking = %q, want kept", got)
+	}
+}
+
+func TestEmptyDoneStreamWithoutFinishReasonFailsAsRetryableNetworkError(t *testing.T) {
+	for name, events := range map[string][]string{
+		"bare done": {
+			"[DONE]",
+		},
+		"usage only without finish_reason": {
+			`{"id":"c1","model":"gemini-4-neon","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":42,"completion_tokens_details":{"reasoning_tokens":42}}}`,
+			"[DONE]",
+		},
+		"reasoning only without finish_reason": {
+			`{"id":"c1","model":"gemini-4-neon","choices":[{"index":0,"delta":{"reasoning_text":"thinking","reasoning_opaque":"sig"}}]}`,
+			"[DONE]",
+		},
+		"empty tool_calls placeholder without finish_reason": {
+			`{"id":"c1","model":"gemini-4-neon","choices":[{"index":0,"delta":{"tool_calls":[{"index":0}]}}]}`,
+			"[DONE]",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := sse(t, events...)
+			_, err := collect(t, context.Background(), driverFor(t, ai.Config{Model: ai.Model{BaseURL: s.URL}}))
+			if err == nil {
+				t.Fatalf("expected error for empty stream without finish_reason")
+			}
+			if !ai.IsKind(err, ai.KindNetwork) || !ai.IsRetryable(err) {
+				t.Fatalf("err = %v, want retryable network error", err)
+			}
+		})
 	}
 }
 

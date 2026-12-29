@@ -370,3 +370,74 @@ func TestExtractJSONFindsTheValueInProse(t *testing.T) {
 		}
 	}
 }
+
+func TestChatReasoningOpaqueIsReplayedOnlyForOpaqueCompatibleChatModels(t *testing.T) {
+	history := []Message{
+		UserMessage("inspect"),
+		{Role: RoleAssistant, Content: Content{
+			ThinkingBlock("plan", ""),
+			ReasoningBlock(ReasoningItem{API: APIOpenAIChat, Model: "gemini-4-neon", EncryptedContent: "opaque-blob"}),
+			ToolCallBlock(ToolCall{ID: "c1", Name: "gh", Input: `{}`, Signature: []byte{0xff, 0x01, 0x02}}),
+		}},
+		ToolResultsMessage(ToolResult{ToolCallID: "c1", ToolName: "gh", Content: TextContent("ok")}),
+	}
+
+	opaqueModel := Model{
+		ID:     "gemini-4-neon",
+		API:    APIOpenAIChat,
+		Compat: OpenAIChatCompat{Thinking: ThinkingEffort, ReasoningOpaque: true},
+	}
+	d := &scripted{scripts: []script{{deltas: []Delta{{Block: TextBlock("done")}}}}}
+	if _, err := NewClientWithDriver(d, opaqueModel).Complete(context.Background(), history); err != nil {
+		t.Fatalf("opaque model failed: %v", err)
+	}
+	gotAssistant := d.reqs[0].Messages[1]
+	if items := gotAssistant.Content.ReasoningItems(); len(items) != 1 || items[0].EncryptedContent != "opaque-blob" {
+		t.Fatalf("opaque model stripped reasoning item: %+v", gotAssistant.Content)
+	}
+	if gotAssistant.Content.Thinking() != "plan" {
+		t.Fatalf("opaque model stripped thinking text: %+v", gotAssistant.Content)
+	}
+	if calls := gotAssistant.ToolCalls(); len(calls) != 1 || len(calls[0].Signature) != 3 {
+		t.Fatalf("opaque gemini model stripped tool signature: %+v", calls)
+	}
+
+	googleModel := Model{ID: "gemini-4-neon", API: APIGoogleGenAI}
+	gd := &scripted{scripts: []script{{deltas: []Delta{{Block: TextBlock("done")}}}}}
+	if _, err := NewClientWithDriver(gd, googleModel).Complete(context.Background(), history); err != nil {
+		t.Fatalf("google model failed: %v", err)
+	}
+	if len(gd.reqs[0].Messages[1].Content.ReasoningItems()) > 0 {
+		t.Errorf("google model leaked openai-chat reasoning item")
+	}
+	if calls := gd.reqs[0].Messages[1].ToolCalls(); len(calls) != 1 || len(calls[0].Signature) != 3 {
+		t.Errorf("google model stripped tool signature: %+v", calls)
+	}
+
+	for _, target := range []Model{
+		{ID: "claude-sonnet-4.5", API: APIOpenAIChat, Compat: OpenAIChatCompat{Thinking: ThinkingEffort, ReasoningOpaque: true}},
+		{ID: "gpt-4.1", API: APIOpenAIChat},
+		{ID: "gpt-5.4", API: APIOpenAIResponses},
+		{ID: "claude-sonnet-5", API: APIAnthropicMessages},
+	} {
+		t.Run(string(target.API)+"/"+target.ID, func(t *testing.T) {
+			d := &scripted{scripts: []script{{deltas: []Delta{{Block: TextBlock("done")}}}}}
+			if _, err := NewClientWithDriver(d, target).Complete(context.Background(), history); err != nil {
+				t.Fatalf("target model %s failed: %v", target, err)
+			}
+			for _, m := range d.reqs[0].Messages {
+				if len(m.Content.ReasoningItems()) > 0 {
+					t.Errorf("%s leaked openai-chat reasoning item: %+v", target, m.Content)
+				}
+				for _, tc := range m.ToolCalls() {
+					if len(tc.Signature) > 0 {
+						t.Errorf("%s leaked Gemini tool signature: %+v", target, tc)
+					}
+				}
+			}
+		})
+	}
+	if len(history[1].ToolCalls()[0].Signature) != 3 {
+		t.Fatalf("strip mutated caller history ToolCall.Signature")
+	}
+}

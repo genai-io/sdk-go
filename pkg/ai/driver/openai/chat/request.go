@@ -3,6 +3,7 @@ package chat
 import (
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
 	"github.com/genai-io/sdk-go/pkg/ai/driver/openai/internal/oai"
@@ -14,6 +15,8 @@ type chatMessage struct {
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
 	ToolCalls        []toolCallParam `json:"tool_calls,omitempty"`
 	ReasoningContent *string         `json:"reasoning_content,omitempty"`
+	ReasoningText    string          `json:"reasoning_text,omitempty"`
+	ReasoningOpaque  string          `json:"reasoning_opaque,omitempty"`
 }
 
 type contentPart struct {
@@ -27,9 +30,18 @@ type imageURLObj struct {
 }
 
 type toolCallParam struct {
-	ID       string            `json:"id"`
-	Type     string            `json:"type"`
-	Function functionCallParam `json:"function"`
+	ID           string                `json:"id"`
+	Type         string                `json:"type"`
+	Function     functionCallParam     `json:"function"`
+	ExtraContent *toolCallExtraContent `json:"extra_content,omitempty"`
+}
+
+type toolCallExtraContent struct {
+	Google *googleToolCallExtra `json:"google,omitempty"`
+}
+
+type googleToolCallExtra struct {
+	ThoughtSignature []byte `json:"thought_signature,omitempty"`
 }
 
 type functionCallParam struct {
@@ -243,19 +255,38 @@ func (d *driver) assistantMessage(msg ai.Message) chatMessage {
 		out.Content = text
 	}
 	if calls := msg.ToolCalls(); len(calls) > 0 {
-		out.ToolCalls = convertToolCalls(calls)
+		out.ToolCalls = d.convertToolCalls(calls)
 	}
 	if d.compat.ReasoningContent {
 		thinking := msg.Content.Thinking()
 		out.ReasoningContent = &thinking
 	}
+	if d.compat.ReasoningOpaque {
+		if opaque := d.chatReasoningOpaque(msg.Content); opaque != "" {
+			out.ReasoningOpaque = opaque
+			if thinking := msg.Content.Thinking(); thinking != "" && !d.compat.ReasoningContent {
+				out.ReasoningText = thinking
+			}
+		}
+	}
 	return out
 }
 
-func convertToolCalls(calls []ai.ToolCall) []toolCallParam {
+func (d *driver) chatReasoningOpaque(c ai.Content) string {
+	var opaque string
+	for _, item := range c.ReasoningItems() {
+		if item.API == ai.APIOpenAIChat && item.EncryptedContent != "" &&
+			(item.Model == "" || d.model.ID == "" || strings.EqualFold(item.Model, d.model.ID)) {
+			opaque = item.EncryptedContent
+		}
+	}
+	return opaque
+}
+
+func (d *driver) convertToolCalls(calls []ai.ToolCall) []toolCallParam {
 	out := make([]toolCallParam, len(calls))
 	for i, tc := range calls {
-		out[i] = toolCallParam{
+		param := toolCallParam{
 			ID:   tc.ID,
 			Type: "function",
 			Function: functionCallParam{
@@ -263,6 +294,13 @@ func convertToolCalls(calls []ai.ToolCall) []toolCallParam {
 				Arguments: tc.Input,
 			},
 		}
+		if d.compat.ReasoningOpaque && len(tc.Signature) > 0 &&
+			(d.model.ID == "" || strings.Contains(strings.ToLower(d.model.ID), "gemini")) {
+			param.ExtraContent = &toolCallExtraContent{
+				Google: &googleToolCallExtra{ThoughtSignature: tc.Signature},
+			}
+		}
+		out[i] = param
 	}
 	return out
 }

@@ -303,6 +303,9 @@ type ReasoningItem struct {
 	// API identifies the format of opaque state so another protocol cannot
 	// replay it. Empty is accepted for histories saved before this was recorded.
 	API API `json:"api,omitempty"`
+	// Model names the model that produced this state when one protocol (such as
+	// Copilot's /chat/completions) serves incompatible model families.
+	Model string `json:"model,omitempty"`
 	// ID is the provider's handle for this piece of reasoning.
 	ID string `json:"id"`
 	// EncryptedContent is the model's own working. Replay it untouched and a

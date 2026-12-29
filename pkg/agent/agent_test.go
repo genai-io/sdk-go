@@ -587,3 +587,144 @@ func TestMessagesQueuedBetweenTurnsEnterAheadOfTheNextInput(t *testing.T) {
 		t.Errorf("the conversation reads %v; the queued message is out of order", held)
 	}
 }
+
+func TestEmptyPostToolReplyRetriesInPlaceWithoutPollutingHistory(t *testing.T) {
+	echo := agent.ToolFunc("echo", "Echo.",
+		func(_ context.Context, _ struct{}) (agent.Result, error) {
+			return agent.TextResult("tool-output"), nil
+		})
+	emptyEndTurn := aitest.Streams(ai.Delta{
+		Usage:      &ai.Usage{Input: 10, Output: 5, Reasoning: 5},
+		StopReason: ai.StopEndTurn,
+	})
+	d := aitest.New(
+		aitest.Asks(ai.ToolCall{ID: "c1", Name: "echo", Input: `{}`}),
+		emptyEndTurn,
+		aitest.Says("final summary"),
+	)
+	a := newAgent(t, d, agent.WithTools(echo), agent.WithRetry(2, 0))
+
+	out, err := outcome(t, a, ai.UserMessage("run"))
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	if out.StopReason != agent.StopEndTurn || out.Message.Text() != "final summary" {
+		t.Fatalf("outcome = (%q, %q), want (end_turn, final summary)", out.StopReason, out.Message.Text())
+	}
+	if d.Calls() != 3 {
+		t.Fatalf("driver calls = %d, want 3", d.Calls())
+	}
+	if out.Usage.Reasoning != 5 {
+		t.Errorf("usage reasoning = %d, want 5 from retried attempt preserved", out.Usage.Reasoning)
+	}
+	if got := len(a.Messages()); got != 4 {
+		t.Fatalf("messages = %d, want 4: %+v", got, a.Messages())
+	}
+}
+
+func TestEmptyPostToolReplyEndsGracefullyWhenRetriesExhausted(t *testing.T) {
+	echo := agent.ToolFunc("echo", "Echo.",
+		func(_ context.Context, _ struct{}) (agent.Result, error) {
+			return agent.TextResult("tool-output"), nil
+		})
+	emptyEndTurn := aitest.Streams(ai.Delta{StopReason: ai.StopEndTurn})
+	d := aitest.New(
+		aitest.Asks(ai.ToolCall{ID: "c1", Name: "echo", Input: `{}`}),
+		emptyEndTurn,
+		emptyEndTurn,
+	)
+	a := newAgent(t, d, agent.WithTools(echo), agent.WithRetry(1, 0))
+
+	out, err := outcome(t, a, ai.UserMessage("run"))
+	if err != nil {
+		t.Fatalf("turn failed unexpectedly: %v", err)
+	}
+	if out.StopReason != agent.StopEndTurn || out.Message.Text() != "" {
+		t.Fatalf("outcome = (%q, %q), want empty end_turn", out.StopReason, out.Message.Text())
+	}
+	if d.Calls() != 3 {
+		t.Fatalf("driver calls = %d, want 3", d.Calls())
+	}
+}
+
+func TestMalformedFunctionCallRetriesAndPreservesNonStandardStopReason(t *testing.T) {
+	malformed := aitest.Streams(ai.Delta{StopReason: ai.StopReason("MALFORMED_FUNCTION_CALL")})
+
+	t.Run("recovers on retry", func(t *testing.T) {
+		d := aitest.New(malformed, aitest.Says("recovered"))
+		a := newAgent(t, d, agent.WithRetry(1, 0))
+		out, err := outcome(t, a, ai.UserMessage("go"))
+		if err != nil || out.StopReason != agent.StopEndTurn || out.Message.Text() != "recovered" {
+			t.Fatalf("outcome = (%+v, %v), want recovered end_turn", out, err)
+		}
+	})
+
+	t.Run("preserves non-standard stop reason when exhausted", func(t *testing.T) {
+		d := aitest.New(malformed, malformed)
+		a := newAgent(t, d, agent.WithRetry(1, 0))
+		out, err := outcome(t, a, ai.UserMessage("go"))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if out.StopReason != agent.StopReason("MALFORMED_FUNCTION_CALL") {
+			t.Fatalf("stop reason = %q, want MALFORMED_FUNCTION_CALL", out.StopReason)
+		}
+	})
+}
+
+func TestEmptyPostToolReplyRetriesWithTrailingRecallMessageAndEmptyStopToolUse(t *testing.T) {
+	echo := agent.ToolFunc("echo", "Echo.",
+		func(_ context.Context, _ struct{}) (agent.Result, error) {
+			return agent.TextResult("tool-output"), nil
+		})
+	emptyToolUse := aitest.Streams(ai.Delta{StopReason: ai.StopToolUse})
+	postInferCalls := 0
+	d := aitest.New(
+		aitest.Asks(ai.ToolCall{ID: "c1", Name: "echo", Input: `{}`}),
+		emptyToolUse,
+		aitest.Says("recovered after recall"),
+	)
+	a := newAgent(t, d,
+		agent.WithTools(echo),
+		agent.WithRetry(2, 0),
+		agent.WithHooks(agent.Hook{
+			PreInfer: func(_ context.Context, inf *agent.Inference) error {
+				if len(inf.Messages) > 0 && inf.Messages[len(inf.Messages)-1].Content.Has(ai.BlockToolResult) {
+					inf.Messages = append(inf.Messages, ai.UserMessage("<memory-recall>fact</memory-recall>"))
+				}
+				return nil
+			},
+			PostInfer: func(_ context.Context, _ *ai.Response) error {
+				postInferCalls++
+				return nil
+			},
+		}),
+	)
+
+	out, err := outcome(t, a, ai.UserMessage("run"))
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	if out.StopReason != agent.StopEndTurn || out.Message.Text() != "recovered after recall" {
+		t.Fatalf("outcome = (%q, %q), want recovered reply", out.StopReason, out.Message.Text())
+	}
+	if postInferCalls != 2 {
+		t.Fatalf("postInferCalls = %d, want 2", postInferCalls)
+	}
+}
+
+func TestEmptyPostToolReplyDoesNotRetryWhenRetriesDisabled(t *testing.T) {
+	echo := agent.ToolFunc("echo", "Echo.",
+		func(_ context.Context, _ struct{}) (agent.Result, error) {
+			return agent.TextResult("tool-output"), nil
+		})
+	d := aitest.New(
+		aitest.Asks(ai.ToolCall{ID: "c1", Name: "echo", Input: `{}`}),
+		aitest.Streams(ai.Delta{StopReason: ai.StopEndTurn}),
+	)
+	a := newAgent(t, d, agent.WithTools(echo))
+	out, err := outcome(t, a, ai.UserMessage("run"))
+	if err != nil || out.StopReason != agent.StopEndTurn || d.Calls() != 2 {
+		t.Fatalf("outcome=(%+v, %v) calls=%d, want empty end_turn with 2 calls", out, err, d.Calls())
+	}
+}

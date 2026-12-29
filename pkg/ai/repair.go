@@ -236,6 +236,10 @@ func (m Model) replayable(block Block) (Block, bool) {
 			return block, m.API == APIOpenAIResponses
 		case APIOpenAIResponses:
 			return block, m.API == APIOpenAIResponses
+		case APIOpenAIChat:
+			return block, m.API == APIOpenAIChat &&
+				CompatOf[OpenAIChatCompat](m).ReasoningOpaque &&
+				(r.Model == "" || m.ID == "" || strings.EqualFold(r.Model, m.ID))
 		default:
 			return block, false
 		}
@@ -247,7 +251,8 @@ func (m Model) replayable(block Block) (Block, bool) {
 			return block, block.Signature != ""
 		case m.API == APIOpenAIChat:
 			block.Signature = ""
-			return block, CompatOf[OpenAIChatCompat](m).ReasoningContent
+			compat := CompatOf[OpenAIChatCompat](m)
+			return block, compat.ReasoningContent || compat.ReasoningOpaque
 		case m.API.googleFamily():
 			block.Signature = ""
 			return block, true
@@ -256,6 +261,20 @@ func (m Model) replayable(block Block) (Block, bool) {
 			// items rather than as text.
 			return block, false
 		}
+	case BlockToolCall:
+		if block.ToolCall == nil || len(block.ToolCall.Signature) == 0 {
+			return block, true
+		}
+		if m.API == "" || m.API.googleFamily() {
+			return block, true
+		}
+		if m.API == APIOpenAIChat && CompatOf[OpenAIChatCompat](m).ReasoningOpaque &&
+			(m.ID == "" || strings.Contains(strings.ToLower(m.ID), "gemini")) {
+			return block, true
+		}
+		clean := cloneBlock(block)
+		clean.ToolCall.Signature = nil
+		return clean, true
 	}
 	return block, true
 }

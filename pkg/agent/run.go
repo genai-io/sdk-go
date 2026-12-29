@@ -8,6 +8,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
@@ -304,6 +305,12 @@ func (a *Agent) reason(ctx context.Context, emit func(Event)) (*ai.Response, ai.
 			return nil, spent, nil, ctx.Err()
 		}
 
+		if err == nil && replays < a.retries {
+			if retryErr := retryablePostToolResponse(inf.Messages, resp); retryErr != nil {
+				err = retryErr
+			}
+		}
+
 		// Read before PostInfer can overwrite err: a failed call earns another
 		// go, an objection to the answer does not.
 		callErr := err
@@ -362,6 +369,42 @@ var errStalled = &ai.Error{Kind: ai.KindNetwork, Message: "agent: the stream wen
 // calls the same failure retryable, and so does this — a bare error here would
 // be read as permanent by ai.IsRetryable.
 var errNoResponse = &ai.Error{Kind: ai.KindNetwork, Message: "agent: the stream ended without a response"}
+
+var (
+	errEmptyPostToolReply = &ai.Error{Kind: ai.KindNetwork, Message: "agent: model returned an empty reply after tool results"}
+	errMalformedToolCall  = &ai.Error{Kind: ai.KindNetwork, Message: "agent: model stopped with a malformed tool call"}
+)
+
+func retryablePostToolResponse(msgs []ai.Message, resp *ai.Response) error {
+	if resp == nil {
+		return nil
+	}
+	if isMalformedToolStop(resp.StopReason) {
+		return errMalformedToolCall
+	}
+	if (resp.StopReason == "" || resp.StopReason == ai.StopEndTurn || resp.StopReason == ai.StopToolUse) &&
+		trailingUserSegmentHasToolResults(msgs) &&
+		strings.TrimSpace(resp.Text()) == "" &&
+		!resp.Content.Has(ai.BlockToolCall) &&
+		!resp.Content.HasImages() {
+		return errEmptyPostToolReply
+	}
+	return nil
+}
+
+func trailingUserSegmentHasToolResults(msgs []ai.Message) bool {
+	for i := len(msgs) - 1; i >= 0 && msgs[i].Role != ai.RoleAssistant; i-- {
+		if msgs[i].Content.Has(ai.BlockToolResult) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMalformedToolStop(reason ai.StopReason) bool {
+	return strings.EqualFold(string(reason), "malformed_function_call") ||
+		strings.EqualFold(string(reason), "unexpected_tool_call")
+}
 
 // stream makes one model call. Silence is bounded at both ends — streamFirst
 // before the endpoint says anything, streamIdle between events once it has —
@@ -888,6 +931,8 @@ func pause(ctx context.Context, backoff time.Duration, failure error) error {
 // complete when it is cut off.
 func endedBecause(reason ai.StopReason) StopReason {
 	switch reason {
+	case "", ai.StopEndTurn, ai.StopToolUse, ai.StopError, ai.StopAborted:
+		return StopEndTurn
 	case ai.StopMaxTokens:
 		return StopMaxTokens
 	case ai.StopRefusal:
@@ -895,7 +940,7 @@ func endedBecause(reason ai.StopReason) StopReason {
 	case ai.StopSequence:
 		return StopSequence
 	default:
-		return StopEndTurn
+		return StopReason(reason)
 	}
 }
 

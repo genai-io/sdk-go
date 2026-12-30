@@ -237,7 +237,7 @@ func (m Model) replayable(block Block) (Block, bool) {
 		case APIOpenAIResponses:
 			return block, m.API == APIOpenAIResponses
 		case APIOpenAIChat:
-			if m.API != APIOpenAIChat || !(r.Model == "" || m.ID == "" || strings.EqualFold(r.Model, m.ID)) {
+			if m.API != APIOpenAIChat || (r.Model != "" && m.ID != "" && !strings.EqualFold(r.Model, m.ID)) {
 				return block, false
 			}
 			compat := CompatOf[OpenAIChatCompat](m)

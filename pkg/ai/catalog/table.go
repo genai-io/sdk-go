@@ -274,7 +274,7 @@ var vendors = []Vendor{
 		BaseURL:     "https://openrouter.ai/api/v1",
 		BaseURLEnv:  "OPENROUTER_BASE_URL",
 		KeyEnv:      []string{"OPENROUTER_API_KEY"},
-		Compat:      ai.OpenAIChatCompat{Thinking: ai.ThinkingReasoningObject},
+		Compat:      ai.OpenAIChatCompat{Thinking: ai.ThinkingReasoningObject, ReasoningDetails: true},
 		Note:        "A gateway over many upstreams; it normalizes reasoning onto reasoning:{effort}.",
 	},
 	{

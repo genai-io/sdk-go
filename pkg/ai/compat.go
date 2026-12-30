@@ -72,10 +72,18 @@ type OpenAIChatCompat struct {
 	// calls so reasoning models keep continuity across multi-turn tool loops.
 	ReasoningOpaque bool `json:"reasoning_opaque,omitempty"`
 
+	// ReasoningDetails replays OpenRouter-style reasoning_details blocks on
+	// assistant messages across multi-turn tool loops.
+	ReasoningDetails bool `json:"reasoning_details,omitempty"`
+
 	// FlattenUserText joins text-only user messages into a string for endpoints
 	// that require it. Multi-block messages otherwise keep their text parts.
 	FlattenUserText bool `json:"flatten_user_text,omitempty"`
 }
+
+// ReasoningDetailsID marks an APIOpenAIChat ReasoningItem whose EncryptedContent
+// stores a marshaled OpenRouter reasoning_details JSON array.
+const ReasoningDetailsID = "reasoning_details"
 
 // OpenAIResponsesCompat is the behavior an OpenAI Responses endpoint needs.
 type OpenAIResponsesCompat struct {

@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strings"
@@ -17,6 +18,7 @@ type chatMessage struct {
 	ReasoningContent *string         `json:"reasoning_content,omitempty"`
 	ReasoningText    string          `json:"reasoning_text,omitempty"`
 	ReasoningOpaque  string          `json:"reasoning_opaque,omitempty"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
 }
 
 type contentPart struct {
@@ -269,18 +271,37 @@ func (d *driver) assistantMessage(msg ai.Message) chatMessage {
 			}
 		}
 	}
+	if d.compat.ReasoningDetails {
+		if details := d.chatReasoningDetails(msg.Content); len(details) > 0 {
+			out.ReasoningDetails = details
+		}
+	}
 	return out
 }
 
 func (d *driver) chatReasoningOpaque(c ai.Content) string {
 	var opaque string
 	for _, item := range c.ReasoningItems() {
-		if item.API == ai.APIOpenAIChat && item.EncryptedContent != "" &&
+		if item.API == ai.APIOpenAIChat && item.ID != ai.ReasoningDetailsID && item.EncryptedContent != "" &&
 			(item.Model == "" || d.model.ID == "" || strings.EqualFold(item.Model, d.model.ID)) {
 			opaque = item.EncryptedContent
 		}
 	}
 	return opaque
+}
+
+func (d *driver) chatReasoningDetails(c ai.Content) json.RawMessage {
+	var encoded string
+	for _, item := range c.ReasoningItems() {
+		if item.API == ai.APIOpenAIChat && item.ID == ai.ReasoningDetailsID && item.EncryptedContent != "" &&
+			(item.Model == "" || d.model.ID == "" || strings.EqualFold(item.Model, d.model.ID)) {
+			encoded = item.EncryptedContent
+		}
+	}
+	if encoded == "" || !json.Valid([]byte(encoded)) {
+		return nil
+	}
+	return json.RawMessage(encoded)
 }
 
 func (d *driver) convertToolCalls(calls []ai.ToolCall) []toolCallParam {

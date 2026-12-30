@@ -237,6 +237,12 @@ func MergeListing(base, live ai.Model) ai.Model {
 	if live.Pricing.Known() {
 		out.Pricing = live.Pricing
 	}
+	out.Unsupported.Tools = out.Unsupported.Tools || live.Unsupported.Tools
+	out.Unsupported.ToolChoice = out.Unsupported.ToolChoice || live.Unsupported.ToolChoice
+	out.Unsupported.System = out.Unsupported.System || live.Unsupported.System
+	out.Unsupported.Multiturn = out.Unsupported.Multiturn || live.Unsupported.Multiturn
+	out.Unsupported.Schema = out.Unsupported.Schema || live.Unsupported.Schema
+	out.Unsupported.SchemaWithTools = out.Unsupported.SchemaWithTools || live.Unsupported.SchemaWithTools
 	if api := listedAPI(out.API, live.API); api != out.API {
 		out.API, out.Compat = api, live.Compat
 	}

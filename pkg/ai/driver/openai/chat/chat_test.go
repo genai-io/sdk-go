@@ -727,3 +727,209 @@ func TestModelsRouteResponsesOnlyEntriesToResponses(t *testing.T) {
 		}
 	}
 }
+
+func TestModelsParsesOpenRouterMetadata(t *testing.T) {
+	s := replies(t, http.StatusOK, nil, `{"data":[
+		{
+			"id":"anthropic/claude-sonnet-4",
+			"name":"Anthropic: Claude Sonnet 4",
+			"description":"Balanced Claude model",
+			"context_length":200000,
+			"top_provider":{"context_length":200000,"max_completion_tokens":64000},
+			"architecture":{"input_modalities":["text","image","file"],"output_modalities":["text"]},
+			"supported_parameters":["tools","structured_outputs","reasoning"],
+			"pricing":{"prompt":"0.000003","completion":"0.000015","input_cache_read":"0.0000003","input_cache_write":"0.00000375"}
+		},
+		{
+			"id":"openai/gpt-4o-mini",
+			"name":"OpenAI: GPT-4o-mini",
+			"top_provider":{"context_length":128000,"max_completion_tokens":16384},
+			"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+			"supported_parameters":["tools","response_format"],
+			"pricing":{"prompt":0.00000015,"completion":0.0000006}
+		},
+		{
+			"id":"openrouter/auto",
+			"name":"Auto Router",
+			"context_length":2000000,
+			"architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+			"supported_parameters":["temperature"],
+			"pricing":{"prompt":"-1","completion":"-1"}
+		},
+		{
+			"id":"black-forest-labs/flux.2-pro",
+			"name":"FLUX.2 Pro",
+			"architecture":{"input_modalities":["text","image"],"output_modalities":["image"]}
+		}
+	]}`)
+
+	openrouter, ok := catalog.Find("openrouter")
+	if !ok {
+		t.Fatal("no openrouter vendor")
+	}
+	ep := openrouter.Endpoint(endpoint.Config{BaseURL: s.URL, APIKey: "sk-or"})
+	if err := ep.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	listed := ep.Models()
+	if len(listed) != 3 {
+		t.Fatalf("got %d models, want 3 (image-only filtered): %+v", len(listed), listed)
+	}
+
+	byID := make(map[string]ai.Model, len(listed))
+	for _, m := range listed {
+		byID[m.ID] = m
+	}
+
+	claude := byID["anthropic/claude-sonnet-4"]
+	if claude.Name != "Anthropic: Claude Sonnet 4" || claude.Description != "Balanced Claude model" {
+		t.Errorf("claude name/desc = %q / %q", claude.Name, claude.Description)
+	}
+	if claude.ContextWindow != 200000 || claude.MaxOutput != 64000 {
+		t.Errorf("claude limits = %d / %d, want 200000 / 64000", claude.ContextWindow, claude.MaxOutput)
+	}
+	if !claude.Accepts(ai.ModalityImage) || !claude.Accepts(ai.ModalityPDF) {
+		t.Errorf("claude input = %v, want image and pdf", claude.Input)
+	}
+	if claude.Pricing.Currency != ai.USD || claude.Pricing.Input != 3 || claude.Pricing.Output != 15 ||
+		claude.Pricing.CacheRead != 0.3 || claude.Pricing.CacheWrite != 3.75 {
+		t.Errorf("claude pricing = %+v", claude.Pricing)
+	}
+	if claude.Unsupported.Tools || claude.Unsupported.Schema {
+		t.Errorf("claude unsupported = %+v, want none", claude.Unsupported)
+	}
+	if len(claude.Efforts()) == 0 || ai.CompatOf[ai.OpenAIChatCompat](claude).Thinking != ai.ThinkingReasoningObject {
+		t.Errorf("claude reasoning/compat = %v / %+v", claude.Efforts(), claude.Compat)
+	}
+
+	mini := byID["openai/gpt-4o-mini"]
+	if mini.ContextWindow != 128000 || mini.MaxOutput != 16384 {
+		t.Errorf("mini limits = %d / %d, want 128000 / 16384", mini.ContextWindow, mini.MaxOutput)
+	}
+	if len(mini.Efforts()) != 0 {
+		t.Errorf("mini efforts = %v, want none for non-reasoning model", mini.Efforts())
+	}
+	if c := ai.CompatOf[ai.OpenAIChatCompat](mini); c.Thinking != ai.ThinkingNone || !c.ReasoningDetails {
+		t.Errorf("mini compat = %+v, want ThinkingNone + ReasoningDetails", c)
+	}
+
+	auto := byID["openrouter/auto"]
+	if auto.Pricing.Known() {
+		t.Errorf("auto pricing = %+v, want unknown for -1 sentinel", auto.Pricing)
+	}
+	if !auto.Unsupported.Tools || !auto.Unsupported.Schema {
+		t.Errorf("auto unsupported = %+v, want Tools and Schema unsupported", auto.Unsupported)
+	}
+}
+
+func TestOpenRouterReasoningDetailsRoundTrip(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		bodies []string
+		step   int
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		cur := step
+		step++
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if cur == 0 {
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step 1 \",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"rt-1\",\"index\":0,\"text\":\"step 1 \"}]}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"rt-1\",\"index\":0,\"text\":\"step 2\",\"signature\":\"sig-abc\"}]}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"id\":\"re-1\",\"index\":1,\"data\":\"ZW5jcnlwdGVk\"}],\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\\\"a.go\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"c2\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	model := ai.Model{
+		ID:      "anthropic/claude-sonnet-4",
+		API:     ai.APIOpenAIChat,
+		BaseURL: server.URL,
+		Compat:  ai.OpenAIChatCompat{Thinking: ai.ThinkingReasoningObject, ReasoningDetails: true},
+	}
+	client := ai.NewClientWithDriver(driverFor(t, ai.Config{Model: model}), model)
+
+	first, err := client.Complete(t.Context(), []ai.Message{ai.UserMessage("check")})
+	if err != nil {
+		t.Fatalf("first turn: %v", err)
+	}
+	if first.Thinking() != "step 1 step 2" {
+		t.Fatalf("thinking = %q, want %q", first.Thinking(), "step 1 step 2")
+	}
+	items := first.Content.ReasoningItems()
+	if len(items) != 1 || items[0].ID != ai.ReasoningDetailsID || items[0].Model != "anthropic/claude-sonnet-4" {
+		t.Fatalf("reasoning items = %+v", items)
+	}
+
+	history := []ai.Message{
+		ai.UserMessage("check"),
+		first.Message(),
+		ai.ToolResultsMessage(ai.ToolResult{ToolCallID: "call_1", ToolName: "read", Content: ai.TextContent("ok")}),
+	}
+	second, err := client.Complete(t.Context(), history)
+	if err != nil || second.Text() != "done" {
+		t.Fatalf("second turn: resp=%+v err=%v", second, err)
+	}
+
+	mu.Lock()
+	secondBody := bodies[1]
+	mu.Unlock()
+	for _, want := range []string{
+		`"reasoning_details":[`,
+		`"text":"step 1 step 2"`,
+		`"signature":"sig-abc"`,
+		`"type":"reasoning.encrypted"`,
+		`"data":"ZW5jcnlwdGVk"`,
+	} {
+		if !strings.Contains(secondBody, want) {
+			t.Errorf("second request body missing %s:\n%s", want, secondBody)
+		}
+	}
+
+	// Different OpenRouter model must not replay another model's reasoning_details.
+	other := ai.Model{
+		ID:      "google/gemini-2.5-pro",
+		API:     ai.APIOpenAIChat,
+		BaseURL: server.URL,
+		Compat:  ai.OpenAIChatCompat{Thinking: ai.ThinkingReasoningObject, ReasoningDetails: true},
+	}
+	otherClient := ai.NewClientWithDriver(driverFor(t, ai.Config{Model: other}), other)
+	if _, err := otherClient.Complete(t.Context(), history); err != nil {
+		t.Fatalf("other model turn: %v", err)
+	}
+	mu.Lock()
+	otherBody := bodies[2]
+	mu.Unlock()
+	if strings.Contains(otherBody, "reasoning_details") {
+		t.Errorf("different OpenRouter model leaked reasoning_details:\n%s", otherBody)
+	}
+
+	// Copilot ReasoningOpaque must not replay OpenRouter reasoning_details.
+	copilotModel := ai.Model{
+		ID:      "anthropic/claude-sonnet-4",
+		API:     ai.APIOpenAIChat,
+		BaseURL: server.URL,
+		Compat:  ai.OpenAIChatCompat{Thinking: ai.ThinkingEffort, ReasoningOpaque: true},
+	}
+	copilotClient := ai.NewClientWithDriver(driverFor(t, ai.Config{Model: copilotModel}), copilotModel)
+	if _, err := copilotClient.Complete(t.Context(), history); err != nil {
+		t.Fatalf("copilot model turn: %v", err)
+	}
+	mu.Lock()
+	copilotBody := bodies[3]
+	mu.Unlock()
+	for _, forbidden := range []string{"reasoning_details", "reasoning_opaque"} {
+		if strings.Contains(copilotBody, forbidden) {
+			t.Errorf("copilot model leaked %s:\n%s", forbidden, copilotBody)
+		}
+	}
+}

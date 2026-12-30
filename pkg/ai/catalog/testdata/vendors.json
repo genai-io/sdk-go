@@ -256,7 +256,8 @@
       "OPENROUTER_API_KEY"
     ],
     "compat": {
-      "thinking": "reasoning_object"
+      "thinking": "reasoning_object",
+      "reasoning_details": true
     },
     "note": "A gateway over many upstreams; it normalizes reasoning onto reasoning:{effort}."
   },

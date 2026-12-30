@@ -82,6 +82,14 @@ func TestMergeListing(t *testing.T) {
 				}
 			},
 		},
+		"unsupported flags reported by the listing are preserved": {
+			live: ai.Model{ID: "acme-pro", Unsupported: ai.Unsupported{Tools: true, Schema: true}},
+			check: func(t *testing.T, got ai.Model) {
+				if !got.Unsupported.Tools || !got.Unsupported.Schema {
+					t.Errorf("Unsupported = %+v, want Tools and Schema", got.Unsupported)
+				}
+			},
+		},
 	}
 
 	for name, tc := range tests {

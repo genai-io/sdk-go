@@ -15,7 +15,10 @@ import (
 	"encoding/json"
 	"io"
 	"iter"
+	"math"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/genai-io/sdk-go/pkg/ai"
 	eventstream "github.com/genai-io/sdk-go/pkg/ai/driver/internal/sse"
@@ -59,6 +62,7 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 		defer func() { _ = res.Body.Close() }()
 
 		calls := toolCallSet{byIndex: make(map[int64]*ai.ToolCall)}
+		var reasoningDetails reasoningDetailSet
 		refused := false
 		complete := false
 		hasOutput := false
@@ -71,6 +75,16 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 					API:              ai.APIOpenAIChat,
 					Model:            d.model.ID,
 					EncryptedContent: reasoningOpaque,
+				})}, nil) {
+					return false
+				}
+			}
+			if encoded := reasoningDetails.marshal(); encoded != "" {
+				if !yield(ai.Delta{Block: ai.ReasoningBlock(ai.ReasoningItem{
+					API:              ai.APIOpenAIChat,
+					Model:            d.model.ID,
+					ID:               ai.ReasoningDetailsID,
+					EncryptedContent: encoded,
 				})}, nil) {
 					return false
 				}
@@ -111,7 +125,12 @@ func (d *driver) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Delta
 				if opaque := decodeJSONString(choice.Delta.ReasoningOpaque); opaque != "" {
 					reasoningOpaque = opaque
 				}
-				if text := reasoningText(choice.Delta.ReasoningContent, choice.Delta.ReasoningText, choice.Delta.Reasoning); text != "" {
+				detailText := reasoningDetails.add(choice.Delta.ReasoningDetails)
+				text := reasoningText(choice.Delta.ReasoningContent, choice.Delta.ReasoningText, choice.Delta.Reasoning)
+				if text == "" {
+					text = detailText
+				}
+				if text != "" {
 					if !yield(ai.Delta{Block: ai.ThinkingBlock(text, "")}, nil) {
 						return
 					}
@@ -190,12 +209,13 @@ type chatChunk struct {
 	Choices []struct {
 		FinishReason string `json:"finish_reason"`
 		Delta        struct {
-			Content          string          `json:"content"`
-			Refusal          string          `json:"refusal"`
-			ReasoningContent json.RawMessage `json:"reasoning_content"`
-			ReasoningText    json.RawMessage `json:"reasoning_text"`
-			ReasoningOpaque  json.RawMessage `json:"reasoning_opaque"`
-			Reasoning        json.RawMessage `json:"reasoning"`
+			Content          string            `json:"content"`
+			Refusal          string            `json:"refusal"`
+			ReasoningContent json.RawMessage   `json:"reasoning_content"`
+			ReasoningText    json.RawMessage   `json:"reasoning_text"`
+			ReasoningOpaque  json.RawMessage   `json:"reasoning_opaque"`
+			Reasoning        json.RawMessage   `json:"reasoning"`
+			ReasoningDetails []json.RawMessage `json:"reasoning_details"`
 			ToolCalls        []struct {
 				Index        int64           `json:"index"`
 				ID           string          `json:"id"`
@@ -265,32 +285,350 @@ func (s *toolCallSet) byID(id string) *ai.ToolCall {
 // Models lists what the endpoint serves.
 func (d *driver) Models(ctx context.Context) ([]ai.Model, error) {
 	var page struct {
-		Data []struct {
-			ID                 string   `json:"id"`
-			ContextLength      int      `json:"context_length"`
-			MaxInputTokens     int      `json:"max_input_tokens"`
-			SupportedEndpoints []string `json:"supported_endpoints"`
-		} `json:"data"`
+		Data []listedModel `json:"data"`
 	}
 	if err := d.client.GetJSON(ctx, "models", nil, &page); err != nil {
 		return nil, fail.Wrap(err)
 	}
 	out := make([]ai.Model, 0, len(page.Data))
 	for _, m := range page.Data {
-		model := ai.Model{ID: m.ID, Name: m.ID, API: ai.APIOpenAIChat, Vendor: d.model.Vendor}
+		if m.Architecture != nil && len(m.Architecture.OutputModalities) > 0 &&
+			!containsFold(m.Architecture.OutputModalities, "text") {
+			continue
+		}
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			name = m.ID
+		}
+		model := ai.Model{
+			ID:          m.ID,
+			Name:        name,
+			Description: strings.TrimSpace(m.Description),
+			API:         ai.APIOpenAIChat,
+			Vendor:      d.model.Vendor,
+		}
 		switch {
 		case m.ContextLength > 0:
 			model.ContextWindow = m.ContextLength
 		case m.MaxInputTokens > 0:
 			model.ContextWindow = m.MaxInputTokens
+		case m.TopProvider != nil && m.TopProvider.ContextLength > 0:
+			model.ContextWindow = m.TopProvider.ContextLength
+		}
+		if m.TopProvider != nil && m.TopProvider.MaxCompletionTokens > 0 {
+			model.MaxOutput = m.TopProvider.MaxCompletionTokens
+		}
+		if m.Architecture != nil {
+			model.Input = parseModalities(m.Architecture.InputModalities)
+		}
+		if pricing, ok := parsePerTokenPricing(m.Pricing); ok {
+			model.Pricing = pricing
 		}
 		if responsesOnly(m.SupportedEndpoints) {
 			model.API = ai.APIOpenAIResponses
 			model.Compat = ai.OpenAIResponsesCompat{NoMaxOutputTokens: true}
+		} else if len(m.SupportedParameters) > 0 {
+			if !containsFold(m.SupportedParameters, "tools") {
+				model.Unsupported.Tools = true
+			}
+			if !containsFold(m.SupportedParameters, "response_format") &&
+				!containsFold(m.SupportedParameters, "structured_outputs") {
+				model.Unsupported.Schema = true
+			}
+			if d.compat.Thinking != ai.ThinkingNone {
+				if containsFold(m.SupportedParameters, "reasoning") ||
+					containsFold(m.SupportedParameters, "include_reasoning") {
+					model.Reasoning = defaultReasoningLadder(model.API, d.compat)
+				} else {
+					compat := d.compat
+					compat.Thinking = ai.ThinkingNone
+					model.Compat = compat
+				}
+			}
 		}
 		out = append(out, model)
 	}
 	return out, nil
+}
+
+type listedModel struct {
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	Description         string   `json:"description"`
+	ContextLength       int      `json:"context_length"`
+	MaxInputTokens      int      `json:"max_input_tokens"`
+	SupportedEndpoints  []string `json:"supported_endpoints"`
+	SupportedParameters []string `json:"supported_parameters"`
+	TopProvider         *struct {
+		ContextLength       int `json:"context_length"`
+		MaxCompletionTokens int `json:"max_completion_tokens"`
+	} `json:"top_provider"`
+	Architecture *struct {
+		InputModalities  []string `json:"input_modalities"`
+		OutputModalities []string `json:"output_modalities"`
+	} `json:"architecture"`
+	Pricing *listedPricing `json:"pricing"`
+}
+
+type listedPricing struct {
+	Prompt          json.RawMessage `json:"prompt"`
+	Completion      json.RawMessage `json:"completion"`
+	InputCacheRead  json.RawMessage `json:"input_cache_read"`
+	InputCacheWrite json.RawMessage `json:"input_cache_write"`
+}
+
+func containsFold(items []string, target string) bool {
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseModalities(names []string) []ai.Modality {
+	var out []ai.Modality
+	for _, raw := range names {
+		var mod ai.Modality
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "text":
+			mod = ai.ModalityText
+		case "image":
+			mod = ai.ModalityImage
+		case "audio":
+			mod = ai.ModalityAudio
+		case "video":
+			mod = ai.ModalityVideo
+		case "file", "pdf":
+			mod = ai.ModalityPDF
+		default:
+			continue
+		}
+		if !slices.Contains(out, mod) {
+			out = append(out, mod)
+		}
+	}
+	return out
+}
+
+func parsePerTokenPricing(p *listedPricing) (ai.Pricing, bool) {
+	if p == nil {
+		return ai.Pricing{}, false
+	}
+	parse := func(raw json.RawMessage) (float64, bool) {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return 0, true
+		}
+		var v float64
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return 0, true
+			}
+			var err error
+			v, err = strconv.ParseFloat(s, 64)
+			if err != nil {
+				return 0, false
+			}
+		} else if json.Unmarshal(trimmed, &v) != nil {
+			return 0, false
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return 0, false
+		}
+		perMillion := math.Round(v*1e12) / 1e6
+		if perMillion > 10_000 {
+			return 0, false
+		}
+		return perMillion, true
+	}
+	in, ok1 := parse(p.Prompt)
+	out, ok2 := parse(p.Completion)
+	cacheRead, ok3 := parse(p.InputCacheRead)
+	cacheWrite, ok4 := parse(p.InputCacheWrite)
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		return ai.Pricing{}, false
+	}
+	pricing := ai.Pricing{
+		Currency:   ai.USD,
+		Input:      in,
+		Output:     out,
+		CacheRead:  cacheRead,
+		CacheWrite: cacheWrite,
+	}
+	if !pricing.Known() {
+		return ai.Pricing{}, false
+	}
+	return pricing, true
+}
+
+func defaultReasoningLadder(api ai.API, compat ai.OpenAIChatCompat) []ai.ReasoningLevel {
+	efforts := ai.Model{API: api, Compat: compat}.WireEfforts()
+	if len(efforts) == 0 {
+		return nil
+	}
+	levels := make([]ai.ReasoningLevel, len(efforts))
+	for i, effort := range efforts {
+		levels[i] = ai.ReasoningLevel{Effort: effort}
+	}
+	if idx := slices.Index(efforts, ai.EffortOff); idx >= 0 {
+		levels[idx].Default = true
+	} else {
+		levels[0].Default = true
+	}
+	return levels
+}
+
+type reasoningDetailEntry struct {
+	typ      string
+	id       string
+	index    int
+	hasIndex bool
+	fields   map[string]any
+}
+
+type reasoningDetailSet struct {
+	entries []*reasoningDetailEntry
+}
+
+func (s *reasoningDetailSet) add(items []json.RawMessage) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var textOut strings.Builder
+	for _, raw := range items {
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil || len(obj) == 0 {
+			continue
+		}
+		typ, _ := obj["type"].(string)
+		id, _ := obj["id"].(string)
+		idx, hasIdx := jsonInt(obj["index"])
+
+		switch typ {
+		case "reasoning.text":
+			if t, _ := obj["text"].(string); t != "" {
+				textOut.WriteString(t)
+			}
+		case "reasoning.summary":
+			if sum, _ := obj["summary"].(string); sum != "" {
+				textOut.WriteString(sum)
+			}
+		}
+
+		if existing := s.match(typ, id, idx, hasIdx, obj); existing != nil {
+			mergeReasoningDetail(existing, typ, obj)
+			continue
+		}
+		s.entries = append(s.entries, &reasoningDetailEntry{
+			typ:      typ,
+			id:       id,
+			index:    idx,
+			hasIndex: hasIdx,
+			fields:   obj,
+		})
+	}
+	return textOut.String()
+}
+
+func (s *reasoningDetailSet) match(typ, id string, idx int, hasIdx bool, obj map[string]any) *reasoningDetailEntry {
+	switch typ {
+	case "reasoning.text", "reasoning.summary":
+		for i := len(s.entries) - 1; i >= 0; i-- {
+			e := s.entries[i]
+			if e.typ != typ {
+				continue
+			}
+			if id != "" && e.id == id {
+				return e
+			}
+			if hasIdx && e.hasIndex && e.index == idx && (id == "" || e.id == "" || e.id == id) {
+				return e
+			}
+		}
+		if id == "" && !hasIdx && len(s.entries) > 0 {
+			last := s.entries[len(s.entries)-1]
+			if last.typ == typ && last.id == "" && !last.hasIndex {
+				return last
+			}
+		}
+		return nil
+
+	case "reasoning.encrypted":
+		// Encrypted payloads are atomic; only deduplicate or fill an identical ID.
+		if id == "" {
+			return nil
+		}
+		newData, _ := obj["data"].(string)
+		for i := len(s.entries) - 1; i >= 0; i-- {
+			e := s.entries[i]
+			if e.typ == typ && e.id == id {
+				oldData, _ := e.fields["data"].(string)
+				if oldData == "" || newData == "" || oldData == newData {
+					return e
+				}
+			}
+		}
+		return nil
+
+	default:
+		return nil
+	}
+}
+
+func mergeReasoningDetail(existing *reasoningDetailEntry, typ string, obj map[string]any) {
+	for k, v := range obj {
+		if v == nil {
+			continue
+		}
+		switch {
+		case typ == "reasoning.text" && k == "text":
+			if add, ok := v.(string); ok && add != "" {
+				prev, _ := existing.fields["text"].(string)
+				existing.fields["text"] = prev + add
+			}
+		case typ == "reasoning.summary" && k == "summary":
+			if add, ok := v.(string); ok && add != "" {
+				prev, _ := existing.fields["summary"].(string)
+				existing.fields["summary"] = prev + add
+			}
+		default:
+			if s, ok := v.(string); ok && s == "" {
+				if _, exists := existing.fields[k]; exists {
+					continue
+				}
+			}
+			existing.fields[k] = v
+		}
+	}
+	if id, _ := obj["id"].(string); id != "" {
+		existing.id = id
+	}
+}
+
+func (s *reasoningDetailSet) marshal() string {
+	if len(s.entries) == 0 {
+		return ""
+	}
+	out := make([]map[string]any, len(s.entries))
+	for i, e := range s.entries {
+		out[i] = e.fields
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func jsonInt(v any) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || math.Trunc(f) != f {
+		return 0, false
+	}
+	return int(f), true
 }
 
 func responsesOnly(endpoints []string) bool {

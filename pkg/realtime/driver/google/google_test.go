@@ -127,6 +127,41 @@ func TestResolveEndpoint(t *testing.T) {
 			t.Fatalf("default resolveInputAudioMIME = %q", got)
 		}
 	})
+
+	t.Run("toGeminiSchema uppercases types and strips unsupported JSON Schema keys", func(t *testing.T) {
+		got := toGeminiSchema(map[string]any{
+			"$schema":              "https://json-schema.org/draft/2020-12/schema",
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"instruction": map[string]any{
+					"type":        "string",
+					"description": "What to do",
+				},
+				"tags": map[string]any{
+					"type":  "array",
+					"items": map[string]any{"type": "string"},
+				},
+			},
+			"required": []string{"instruction"},
+		})
+		if got["type"] != "OBJECT" {
+			t.Fatalf("type = %v, want OBJECT", got["type"])
+		}
+		if _, exists := got["additionalProperties"]; exists {
+			t.Fatalf("expected additionalProperties stripped: %+v", got)
+		}
+		props, _ := got["properties"].(map[string]any)
+		inst, _ := props["instruction"].(map[string]any)
+		if inst["type"] != "STRING" || inst["description"] != "What to do" {
+			t.Fatalf("unexpected instruction prop: %+v", inst)
+		}
+		tags, _ := props["tags"].(map[string]any)
+		items, _ := tags["items"].(map[string]any)
+		if tags["type"] != "ARRAY" || items["type"] != "STRING" {
+			t.Fatalf("unexpected tags prop: %+v", tags)
+		}
+	})
 }
 
 func TestGeminiLiveSessionLifecycle(t *testing.T) {

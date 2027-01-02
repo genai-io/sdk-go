@@ -61,9 +61,9 @@ type bidiTool struct {
 }
 
 type bidiFunctionDeclaration struct {
-	Name                 string `json:"name"`
-	Description          string `json:"description,omitempty"`
-	ParametersJSONSchema any    `json:"parametersJsonSchema,omitempty"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
 }
 
 type bidiContent struct {

@@ -257,9 +257,9 @@ func buildSetupMessage(modelResource string, cfg realtime.Config) clientMessage 
 		decls := make([]*bidiFunctionDeclaration, 0, len(cfg.Tools))
 		for _, t := range cfg.Tools {
 			decls = append(decls, &bidiFunctionDeclaration{
-				Name:                 t.Name,
-				Description:          t.Description,
-				ParametersJSONSchema: t.Parameters,
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  toGeminiSchema(t.Parameters),
 			})
 		}
 		setup.Tools = []*bidiTool{{FunctionDeclarations: decls}}
@@ -281,6 +281,79 @@ func buildSetupMessage(modelResource string, cfg realtime.Config) clientMessage 
 		}
 	}
 	return clientMessage{Setup: setup}
+}
+
+// toGeminiSchema translates a standard JSON Schema object into the OpenAPI-style
+// Schema subset accepted by Gemini Live's BidiGenerateContent FunctionDeclaration.parameters
+// (which ignores parametersJsonSchema on v1beta Live endpoints).
+func toGeminiSchema(raw map[string]any) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]any)
+
+	if typ, ok := raw["type"].(string); ok && typ != "" {
+		out["type"] = strings.ToUpper(typ)
+	} else if types, ok := raw["type"].([]any); ok {
+		for _, entry := range types {
+			s, _ := entry.(string)
+			if strings.EqualFold(s, "null") {
+				out["nullable"] = true
+			} else if s != "" && out["type"] == nil {
+				out["type"] = strings.ToUpper(s)
+			}
+		}
+	}
+	if desc, ok := raw["description"].(string); ok && desc != "" {
+		out["description"] = desc
+	}
+	if format, ok := raw["format"].(string); ok && format != "" {
+		out["format"] = format
+	}
+	if nullable, ok := raw["nullable"].(bool); ok && nullable {
+		out["nullable"] = true
+	}
+	if enumVal, ok := raw["enum"]; ok {
+		out["enum"] = enumVal
+	}
+	if props, ok := raw["properties"].(map[string]any); ok && len(props) > 0 {
+		converted := make(map[string]any, len(props))
+		for k, v := range props {
+			if sub, ok := v.(map[string]any); ok {
+				if cs := toGeminiSchema(sub); len(cs) > 0 {
+					converted[k] = cs
+				}
+			}
+		}
+		if len(converted) > 0 {
+			out["properties"] = converted
+		}
+	}
+	if items, ok := raw["items"].(map[string]any); ok {
+		if cs := toGeminiSchema(items); len(cs) > 0 {
+			out["items"] = cs
+		}
+	}
+	switch req := raw["required"].(type) {
+	case []string:
+		if len(req) > 0 {
+			out["required"] = append([]string(nil), req...)
+		}
+	case []any:
+		var list []string
+		for _, v := range req {
+			if s, ok := v.(string); ok && s != "" {
+				list = append(list, s)
+			}
+		}
+		if len(list) > 0 {
+			out["required"] = list
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 var _ realtime.Client = (*Client)(nil)
